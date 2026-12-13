@@ -26,3 +26,25 @@ def in_process_batch(monkeypatch):
 
     monkeypatch.setattr(BatchWorker, 'run', run)
     monkeypatch.setattr(BatchWorker, 'close', close)
+
+
+@pytest.fixture
+def inspect_trial(monkeypatch):
+    """Keep each transient trial alive for assertions only, until fixture teardown."""
+    from contextlib import ExitStack, contextmanager
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from generals_arena.competitions import private
+
+    stores = {}
+    with ExitStack() as stack:
+        @contextmanager
+        def directory(**options):
+            path = stack.enter_context(TemporaryDirectory(**options))
+            yield path
+            store = private.CompetitionStore(Path(path) / 'league')
+            for job in store.jobs():
+                stores[job['id']] = store
+
+        monkeypatch.setattr(private, 'TemporaryDirectory', directory)
+        yield lambda report: stores[report['job']['id']]

@@ -524,7 +524,8 @@ def test_mixed_player_counts_have_independent_ratings_and_duplicate_accounting(t
         assert row['wins']+row['losses']+row['draws'] == count-1
     before = store.leaderboards()
     assert before['ffa']['anchor'] is None and before['ffa']['rating_mean'] == 1000
-    assert before['1v1']['rating_model'] == 'egf-gor'
+    assert before['1v1']['online_rating_model'] == 'egf-gor'
+    assert before['1v1']['rating_model'] == 'bradley-terry'
     assert store.rebuild() == before['1v1']
     assert store.leaderboards() == before
     assert store.pair_counts(target, '1v1') == store.pair_counts(target, 'ffa') == {store.reference:1}
@@ -549,18 +550,21 @@ def test_dual_pool_scores_keep_raw_gor_and_global_ffa_mean(tmp_path):
     gor = store.ratings('1v1')
     assert gor[a] > 0 > gor[b]
     assert duel['rating_mode'] == '1v1'
-    assert all(row['elo'] == 1000 for row in store.leaderboard('ffa')['ranking'])
+    assert all(row['elo'] is None and row['online_elo'] == 1000 for row in store.leaderboard('ffa')['ranking'])
     ffa = complete('ffa', [a,b,c], [None,2,1])
     assert ffa['rating_mode'] == 'ffa' and store.ratings('1v1') == gor
     assert sum(store.ratings('ffa').values()) == pytest.approx(3000)
     board = store.leaderboard('1v1')
     rows = {row['entrant_id']:row for row in board['ranking']}
     assert rows[b]['elo'] == 0 and rows[b]['raw_elo'] < 0
-    assert rows[idle]['raw_elo'] == 0 and rows[idle]['elo'] == -gor[b]
-    assert board['rating_offset'] == gor[b]
+    assert rows[idle]['raw_elo'] == 0 and rows[idle]['online_elo'] == -gor[b]
+    assert rows[idle]['elo'] is None and rows[idle]['rank'] is None
+    assert board['online_rating_offset'] == gor[b]
     store.register({'name':'new','kind':'baseline','policy':'defensive'})
     ffa_rows = store.leaderboard('ffa')['ranking']
-    assert sum(row['elo'] for row in ffa_rows) / len(ffa_rows) == pytest.approx(1000)
+    rated = [row['elo'] for row in ffa_rows if row['elo'] is not None]
+    assert len(rated) == 3 and sum(rated) / len(rated) == pytest.approx(1000)
+    assert sum(row['online_elo'] for row in ffa_rows) / len(ffa_rows) == pytest.approx(1000)
     assert store.matches(mode='1v1')['total'] == store.matches(mode='ffa')['total'] == 1
     before = store.leaderboards()
     assert CompetitionStore(store.directory).leaderboards() == before
@@ -575,6 +579,48 @@ def test_fresh_rating_schema_does_not_silently_read_old_global_pool(tmp_path):
         db.execute("UPDATE meta SET value=? WHERE key='manifest'", (json.dumps(manifest),))
     with pytest.raises(ValueError, match='archived rules'):
         CompetitionStore(store.directory)
+
+
+@pytest.mark.parametrize('players,has_alternative', [(2, False), (4, False), (4, True)])
+def test_publication_rates_both_sides_and_persists_repeat_discount(tmp_path, players, has_alternative):
+    store = league(tmp_path, player_counts=(players,))
+    reference = store.reference
+    extra = []
+    if players == 4:
+        incumbent = store.register({'name': 'old', 'kind': 'baseline', 'policy': 'aggressive'})
+        extra = [incumbent['entrant_id'], incumbent['entrant_id']]
+    if has_alternative:
+        store.register({'name': 'alternative', 'kind': 'baseline', 'policy': 'defensive'})
+    entrant, publication = store.add({'name': 'new', 'kind': 'baseline', 'policy': 'expansion'},
+                                     games=4, publication=True)
+    target = entrant['entrant_id']
+    seats = [target, reference, *extra]
+    for group in (0, 1):
+        store = CompetitionStore(store.directory)
+        plans = [{'game_id': f'{group}-{rotation}', 'map_seed': group, 'entrant_ids': seats,
+                  'rating_group_size': 2} for rotation in (0, 1)]
+        store.insert_plans(plans, publication)
+        expected = (1 + 1 / 25)**-2 if has_alternative and group else 1.
+        for plan in plans:
+            assert plan['rating_scale'] == expected
+            result = store.complete_result({
+                **plan, 'ticks': 8, 'winner_seat': 0, 'placements': list(range(1, players + 1)),
+                'elimination_ticks': [None] + [8] * (players - 1),
+                'kills': [players - 1] + [0] * (players - 1),
+                'final_alive': [True] + [False] * (players - 1),
+            }, b'replay')
+            changes = result['rating_changes']
+            assert set(changes) == set(seats)
+            assert all(change['weight'] == expected / 2 for change in changes.values())
+            assert changes[target]['delta'] > 0 > changes[reference]['delta']
+            if players == 4:
+                assert sum(change['delta'] for change in changes.values()) == pytest.approx(0., abs=1e-12)
+    after = store.leaderboard()
+    assert all(row['rated_games'] == (4 if row['entrant_id'] in seats else 0) for row in after['ranking'])
+    if players == 4:
+        assert after['rating_mean'] == pytest.approx(1000.)
+    assert store.rebuild() == after
+    assert store.replay('1-1') == (result, b'replay')
 
 
 def test_parallel_execution_resumes_without_duplicate_games(tmp_path):

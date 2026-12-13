@@ -14,11 +14,12 @@ def report(mode='1v1',ids=('wait','a','b'),raw=None,offset=0,anchor='wait'):
             'ranking':[{'entrant_id':key,'raw_elo':raw[key],'elo':raw[key]-offset} for key in ids]}
 
 
-def add_maps(model,ids,seeds,rotations=1):
+def add_maps(model,ids,seeds,rotations=1,**fields):
     for seed in seeds:
         for rotation in range(rotations):
             game=dict(game_id=f'{seed}-{rotation}-'+','.join(ids),entrant_ids=ids,map_seed=seed,map={'width':25,'height':25},
-                      elimination_ticks=[None]*len(ids),placements=[(len(ids)+1)/2]*len(ids),rating_policy=POLICY,rating_group_size=rotations)
+                      elimination_ticks=[None]*len(ids),placements=[(len(ids)+1)/2]*len(ids),rating_policy=POLICY,rating_group_size=rotations,
+                      **fields)
             model.add(game,'job')
             model.add(game,'job')
 
@@ -91,3 +92,19 @@ def test_gor_without_wait_sparse_samples_and_mixed_modes_do_not_invent_precision
         model.add(dict(game_id='ffa',entrant_ids=['a','b','c']))
     with pytest.raises(ValueError,match='different rating'):
         model.annotate(report('ffa'))
+
+
+@pytest.mark.parametrize('mode,incumbents', [('1v1', ['wait', 'a']), ('ffa', ['wait', 'a', 'b'])])
+def test_publication_maps_add_conditional_information_only_for_candidate(mode, incumbents):
+    model = RatingUncertainty(mode)
+    add_maps(model, incumbents, range(20))
+    before = report(mode, ids=incumbents)
+    model.annotate(before)
+    seats = ['new', *incumbents[1:]]
+    add_maps(model, seats, range(20), rating_target='new')
+    after = report(mode, ids=[*incumbents, 'new'])
+    model.annotate(after)
+    assert after['ranking'][:-1] == before['ranking']
+    candidate = after['ranking'][-1]
+    assert candidate['ci_blocks'] == 20
+    assert candidate['elo_ci']['method'] == 'mode-fisher-fixed-opponents-v1'

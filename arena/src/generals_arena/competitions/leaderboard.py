@@ -7,9 +7,7 @@ import re
 import threading
 
 from generals_arena.util import digest
-
-
-from generals_arena.competitions.uncertainty import RatingUncertainty
+from generals_arena.competitions.batch_ratings import compact_result, joint_ranking
 from generals_arena.competitions.rating import validate_mode, ranks
 
 
@@ -119,7 +117,8 @@ def version_deltas(rows):
         versions.sort(key=lambda item: item[0])
         for (_, previous), (_, current) in zip(versions, versions[1:]):
             current['previous_version'] = previous['name']
-            if current['games'] and previous['games']:
+            if (current['games'] and previous['games']
+                    and current['elo'] is not None and previous['elo'] is not None):
                 current['elo_delta'] = current['elo'] - previous['elo']
 
 
@@ -130,60 +129,62 @@ class LeaderboardStatistics:
         self.store = store
         self.mode = validate_mode(mode or store.default_mode())
         self.lock = threading.Lock()
+        self._reset(None)
+
+    def _reset(self, revision):
         self.sequence = -1
         self.completed = 0
         self.totals = {}
-        self.uncertainty = RatingUncertainty(self.mode)
-        self.revision = None
+        self.evidence = []
+        self.revision = revision
         self.matrix, self.duels = WinMatrix(), DuelStatistics()
         self.report_key = self.report = None
 
     def leaderboard(self, progress=None):
         with self.lock:
-            report = self.store.leaderboard(self.mode, include_retired=True)
-            count = report['completed_games']
+            # Read the full roster (including retired IDs) and game suffix from
+            # one snapshot, then release the reader before the joint fit.
             with self.store.connect() as db:
+                report = self.store._online_leaderboard(db, self.mode)
+                count = report['completed_games']
                 row = db.execute("SELECT value FROM meta WHERE key='rating_revision'").fetchone()
                 revision = row[0] if row else None
-            report_key = digest([report, revision])
-            if self.report_key == report_key:
-                return deepcopy(self.report)
-            if count < self.completed or revision != self.revision:
-                self.sequence, self.completed, self.totals = -1, 0, {}
-                self.uncertainty = RatingUncertainty(self.mode)
-                self.revision = revision
-                self.matrix, self.duels = WinMatrix(), DuelStatistics()
-            # Limit to the same completed prefix as the rating snapshot, even if
-            # a worker commits another match while this request is running.
-            with self.store.connect() as db:
-                pending = db.execute("SELECT sequence,result,job_id FROM games WHERE status='complete' AND "
-                                     + self.store._mode_predicate(self.mode) + ' AND sequence>? ORDER BY sequence LIMIT ?',
-                                     (self.sequence, count - self.completed)).fetchall()
-            if pending:
-                for row in pending:
-                    result = json.loads(row['result'])
-                    samples = match_statistics(result, result["kills"])
-                    self.uncertainty.add(result, row['job_id'])
-                    self.matrix.add(result)
-                    if self.mode == '1v1':
-                        self.duels.add(result)
-                    for entrant, sample in samples.items():
-                        total = self.totals.setdefault(entrant, dict(games=0, win_rate=0.,
-                                                                   survival_index=0., kill_index=0.))
-                        total['games'] += 1
-                        for key, value in sample.items():
-                            total[key] += value
-                    self.sequence = row['sequence']
-                    self.completed += 1
-                    if progress:
-                        progress(self.completed, count)
+                report_key = digest([report, revision])
+                if self.report_key == report_key:
+                    return deepcopy(self.report)
+                # An ID migration can reassign earlier games while the global
+                # sequence keeps growing. Cached games must be a prefix for
+                # every entrant, or the matrix would strand the old ID's games.
+                games = {r['entrant_id']: r['games'] for r in report['ranking']}
+                if (count < self.completed or revision != self.revision or
+                        any(t['games'] > games.get(k, 0) for k, t in self.totals.items())):
+                    self._reset(revision)
+                pending = db.execute("SELECT sequence,result FROM games WHERE status='complete' AND "
+                                     + self.store._mode_predicate(self.mode) + ' AND sequence>? ORDER BY sequence',
+                                     (self.sequence,)).fetchall()
+            for row in pending:
+                result = json.loads(row['result'])
+                samples = match_statistics(result, result["kills"])
+                self.evidence.append(compact_result(result))
+                self.matrix.add(result)
+                if self.mode == '1v1':
+                    self.duels.add(result)
+                for entrant, sample in samples.items():
+                    total = self.totals.setdefault(entrant, dict(games=0, win_rate=0.,
+                                                               survival_index=0., kill_index=0.))
+                    total['games'] += 1
+                    for key, value in sample.items():
+                        total[key] += value
+                self.sequence = row['sequence']
+                self.completed += 1
+                if progress:
+                    progress(self.completed, count)
+            report = joint_ranking(report, self.evidence)
             for row in report['ranking']:
                 total = self.totals.get(row['entrant_id'])
                 for key in ('win_rate', 'survival_index', 'kill_index'):
                     row[key] = total[key] / total['games'] if total else None
             version_deltas(report['ranking'])
-            self.uncertainty.annotate(report)
-            report["ranking"] = [row for row in report["ranking"] if not row.get("retired")]
             if self.mode == '1v1':
                 self.duels.annotate(report['ranking'])
             report['win_matrix'] = self.matrix.report([row for row in report['ranking'] if row['kind'] != 'human'])

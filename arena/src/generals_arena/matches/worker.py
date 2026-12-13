@@ -107,6 +107,29 @@ def snapshot(game, seats=()):
             'views': {seat: game.view(seat) for seat in seats}}
 
 
+def _worker_entry(target, connection, cache_directory):
+    native.use_worker_cache(cache_directory)
+    target(connection)
+
+
+def spawn_worker(target):
+    context = multiprocessing.get_context('spawn')
+    connection, child = context.Pipe()
+    cache = None
+    try:
+        cache = tempfile.TemporaryDirectory(prefix='policy-worker-', dir=native._private_cache())
+        process = context.Process(target=_worker_entry, args=(target, child, cache.name), daemon=True)
+        process.start()
+    except BaseException:
+        connection.close()
+        if cache is not None:
+            cache.cleanup()
+        raise
+    finally:
+        child.close()
+    return process, connection, cache
+
+
 def child_loop(connection):
     from collections import OrderedDict
     resources = OrderedDict()
@@ -189,6 +212,7 @@ class MatchWorker:
     def __init__(self):
         self.process = self.connection = self.journal = None
         self._batch_worker = None
+        self._policy_cache = None
         self.stop = None
 
     def run_batch(self, entries, plans, **options):
@@ -204,11 +228,10 @@ class MatchWorker:
         if self.process is not None:
             self.process.join()
             self.connection.close()
-        context = multiprocessing.get_context('spawn')
-        self.connection, child = context.Pipe()
-        self.process = context.Process(target=child_loop,args=(child,),daemon=True)
-        self.process.start()
-        child.close()
+            self.process = self.connection = None
+            self._policy_cache.cleanup()
+            self._policy_cache = None
+        self.process, self.connection, self._policy_cache = spawn_worker(child_loop)
 
     def begin(self, entries, plan, *, max_ticks, run=False, decision_limit_ms=None):
         from generals_arena.policies.limits import freeze_plan
@@ -340,7 +363,9 @@ class MatchWorker:
                     self.process.kill()
             self.process.join()
             self.connection.close()
-            self.process = None
+            self.process = self.connection = None
+            self._policy_cache.cleanup()
+            self._policy_cache = None
         if self.journal is not None:
             path = self.journal.path
             self.journal.close()

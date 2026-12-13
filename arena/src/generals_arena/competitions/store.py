@@ -1,21 +1,23 @@
 """SQLite transactions keep results, compressed traces, and ratings consistent."""
-from generals_arena.competitions.titles import rating_title
 from contextlib import contextmanager
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import sqlite3
 import time
 import threading
 import uuid
 
-from generals_arena.policies.entries import prepare_entrant
+from generals_arena.policies.entries import prepare_entrant, registration
 from generals_arena.policies.native import decision_timeout
 from generals_arena.matches.results import seat_outcome
 from generals_arena.util import canonical, integer, process_lock
 from generals_arena.competitions.config import LeagueConfig
-from generals_arena.competitions.rating import (CF_SCALE, FFA_MEAN, MODES, POLICY, PROVISIONAL_GAMES,
-                                                initial_rating, ranks, rating_mode, score, validate_mode)
+from generals_arena.competitions.batch_ratings import DEFAULT_RESAMPLES, compact_result, joint_ranking
+from generals_arena.competitions.rating import (CF_SCALE, MODES, POLICY, PROVISIONAL_GAMES,
+                                                initial_rating, ranks, rating_mode, score, validate_mode,
+                                                weight_publication_plans)
 
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -31,6 +33,9 @@ CREATE TABLE ratings(mode TEXT NOT NULL, entrant_id TEXT NOT NULL REFERENCES ent
 CREATE INDEX games_status ON games(status, created);
 CREATE INDEX games_completed_players ON games(status,json_array_length(plan, '$.entrant_ids'),sequence);
 """
+
+_PUBLICATION_RATING_TARGET = 'publication_rating_target:'
+_PUBLICATION_EXPOSURE = 'publication_exposure:'
 
 
 class CompetitionStore:
@@ -77,7 +82,7 @@ class CompetitionStore:
                 db.executemany("INSERT INTO meta VALUES (?,?)",
                                [("manifest", canonical(manifest)), ("rating_reference", canonical(random["entrant_id"]))])
                 db.execute("INSERT INTO entrants VALUES (?,?,?,?)",
-                           (random["entrant_id"], random["name"], random["kind"], canonical(random)))
+                           (random["entrant_id"], random["name"], random["kind"], canonical(registration(random))))
         except BaseException:
             path.unlink(missing_ok=True)
             raise
@@ -277,7 +282,8 @@ class CompetitionStore:
             if canonical(current) != canonical(self.manifest):
                 raise ValueError("league changed; reopen it before registering the policy package")
 
-    def add(self, spec, *, base_dir=Path("."), games=1000):
+    def add(self, spec, *, base_dir=Path("."), games=1000, publication=False):
+        """Schedule a job with per-opponent rating weights for a publication."""
         self.verify_execution()
         integer("games", games, 1)
         if not isinstance(spec, dict):
@@ -289,18 +295,22 @@ class CompetitionStore:
             self._verify_package_registration_manifest(db, entrant)
             old = db.execute("SELECT * FROM entrants WHERE name=?", (entrant["name"],)).fetchone()
             if old:
-                if old["id"] != entrant["entrant_id"]:
-                    raise ValueError("name already identifies a different version; give the new algorithm a new name")
+                entrant['entrant_id'] = old['id']
+                db.execute('UPDATE entrants SET kind=?,data=? WHERE id=?',
+                           (entrant['kind'], canonical(registration(entrant)), old['id']))
                 job = db.execute("SELECT id FROM jobs WHERE entrant_id=? ORDER BY created LIMIT 1",
                                  (old["id"],)).fetchone()
                 if job:
                     return entrant, job['id']  # Idempotent registration.
             else:
                 db.execute("INSERT INTO entrants VALUES (?,?,?,?)",
-                       (entrant["entrant_id"], entrant["name"], entrant["kind"], canonical(entrant)))
+                       (entrant["entrant_id"], entrant["name"], entrant["kind"], canonical(registration(entrant))))
             job_id = uuid.uuid4().hex
             db.execute("INSERT INTO jobs(id,entrant_id,budget,created) VALUES (?,?,?,?)",
                        (job_id, entrant["entrant_id"], games, time.time()))
+            if publication:
+                db.execute("INSERT INTO meta VALUES (?,?)",
+                           (_PUBLICATION_EXPOSURE + job_id, canonical({mode: {} for mode in MODES})))
         return entrant, job_id
 
     def register(self, spec, *, base_dir=Path('.')):
@@ -312,11 +322,13 @@ class CompetitionStore:
         with self.connect(write=True) as db:
             self._verify_package_registration_manifest(db, entrant)
             old = db.execute('SELECT id FROM entrants WHERE name=?', (entrant['name'],)).fetchone()
-            if old and old['id'] != entrant['entrant_id']:
-                raise ValueError('name already identifies a different version')
-            if not old:
+            if old:
+                entrant['entrant_id'] = old['id']
+                db.execute('UPDATE entrants SET kind=?,data=? WHERE id=?',
+                           (entrant['kind'], canonical(registration(entrant)), old['id']))
+            else:
                 db.execute('INSERT INTO entrants VALUES (?,?,?,?)',
-                    (entrant['entrant_id'], entrant['name'], entrant['kind'], canonical(entrant)))
+                    (entrant['entrant_id'], entrant['name'], entrant['kind'], canonical(registration(entrant))))
         return entrant
 
     def account(self, name):
@@ -326,7 +338,7 @@ class CompetitionStore:
         entrant = {"entrant_id": key, "name": name.strip(), "kind": "human", "version": "human"}
         try:
             with self.connect(write=True) as db:
-                db.execute("INSERT INTO entrants VALUES (?,?,?,?)", (key, entrant["name"], "human", canonical(entrant)))
+                db.execute("INSERT INTO entrants VALUES (?,?,?,?)", (key, entrant["name"], "human", canonical(registration(entrant))))
         except sqlite3.IntegrityError as exc:
             raise ValueError("this name is already registered; select the existing account or use another name") from exc
         return {"entrant": entrant}
@@ -373,9 +385,21 @@ class CompetitionStore:
             db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (str(error), job_id))
 
     def insert_plans(self, plans, job_id=None, status="pending"):
+        plans = list(plans)
         with self.connect(write=True) as db:
             row = db.execute("SELECT value FROM meta WHERE key='retired_entrants'").fetchone()
             retired = set(json.loads(row[0])) if row else set()
+            if plans and job_id is not None:
+                key = _PUBLICATION_EXPOSURE + job_id
+                row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                if row is not None:
+                    target = db.execute("SELECT entrant_id FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+                    excluded = retired | self._disabled_policy_ids(db) | {target}
+                    active = {r[0] for r in db.execute("SELECT id FROM entrants WHERE kind<>'human'")}
+                    exposure = json.loads(row[0])
+                    # Schedulers insert complete rotation groups. Retries reuse the saved plan.
+                    weight_publication_plans(plans, target, exposure, available_opponents=active - excluded)
+                    db.execute("UPDATE meta SET value=? WHERE key=?", (canonical(exposure), key))
             for plan in plans:
                 if retired.intersection(plan['entrant_ids']):
                     raise ValueError('entrant was retired before scheduling; restore it or regenerate the schedule')
@@ -407,7 +431,7 @@ class CompetitionStore:
                 UNION ALL SELECT left_id,games FROM matchup_coverage WHERE mode=? AND right_id=?""",
                 (mode, target, mode, target)))
 
-    def _score(self, db, result):
+    def _score(self, db, result, job_id):
         ids = result["entrant_ids"]
         mode = rating_mode(result)
         result['rating_mode'] = mode
@@ -418,17 +442,29 @@ class CompetitionStore:
         old = {r["entrant_id"]: r["elo"] for r in rows}
         games = {r["entrant_id"]: r["rated_games"] for r in rows}
         changes = score(old, result, games)
+        result.pop('rating_target', None)
+        if job_id is not None:
+            target = db.execute("SELECT value FROM meta WHERE key=?",
+                                (_PUBLICATION_RATING_TARGET + job_id,)).fetchone()
+            if target is not None:
+                target = json.loads(target[0])
+                # FFA needs all deltas for its correction before selecting the candidate's.
+                changes = {target: changes[target]}
+                result['rating_target'] = target
         result["ranks"] = ranks(result)
         result["rating_changes"] = changes
-        for key in dict.fromkeys(ids):
+        for key in keys:
             seats = [seat for seat, entrant in enumerate(ids) if entrant == key]
             appearances = len(seats)
             outcomes = [seat_outcome(result, seat) for seat in seats]
             win, loss, draw = (outcomes.count(outcome) for outcome in ('win', 'loss', 'draw'))
+            change = changes.get(key)
+            elo = change['after'] if change else old.get(key, initial_rating(mode))
+            rated_games = change['rated_games'] if change else games.get(key, 0)
             db.execute("""INSERT INTO ratings VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(mode,entrant_id)
                 DO UPDATE SET elo=excluded.elo,games=games+1,rated_games=excluded.rated_games,appearances=appearances+excluded.appearances,
                 wins=wins+excluded.wins,losses=losses+excluded.losses,draws=draws+excluded.draws""",
-                       (mode, key, changes[key]["after"], 1, changes[key]["rated_games"], appearances, win, loss, draw))
+                       (mode, key, elo, 1, rated_games, appearances, win, loss, draw))
 
     def complete(self, game):
         return self.complete_result(game.result(), game.replay_blob())
@@ -447,8 +483,12 @@ class CompetitionStore:
     def disabled_policy_ids(self):
         """Fatal C++ errors disqualify; decision timeouts only surrender a seat."""
         with self.connect() as db:
-            native = {r[0] for r in db.execute("SELECT id FROM entrants WHERE kind='cpp'")}
-            rows = db.execute("SELECT result FROM games WHERE status='failed' AND result IS NOT NULL").fetchall()
+            return self._disabled_policy_ids(db)
+
+    @staticmethod
+    def _disabled_policy_ids(db):
+        native = {r[0] for r in db.execute("SELECT id FROM entrants WHERE kind='cpp'")}
+        rows = db.execute("SELECT result FROM games WHERE status='failed' AND result IS NOT NULL")
         disabled = set()
         for row in rows:
             result = json.loads(row[0])
@@ -480,7 +520,7 @@ class CompetitionStore:
                 if row["status"] not in ("pending", "live") or any(result.get(key) != value for key, value in plan.items()):
                     raise ValueError("game plan/status mismatch")
                 result = {**result, "sequence": sequence}
-                self._score(db, result)
+                self._score(db, result, row['job_id'])
                 db.execute("UPDATE games SET status='complete',result=?,replay=?,sequence=?,finished=? WHERE id=?",
                            (canonical(result), blob, sequence, time.time(), result["game_id"]))
                 if row["job_id"]:
@@ -496,22 +536,23 @@ class CompetitionStore:
             else:
                 db.execute("UPDATE games SET status='aborted',finished=? WHERE status='live' AND id=?", (time.time(), game_id))
 
-    def leaderboard(self, mode=None, *, include_retired=False):
-        mode = validate_mode(mode or self.default_mode())
-        with self.connect() as db:
-            rows = [dict(row) for row in db.execute("""SELECT e.id entrant_id,e.name,e.kind,
-                e.rowid registration_order,COALESCE(r.elo,?) raw_elo,COALESCE(r.games,0) games,COALESCE(r.rated_games,0) rated_games,COALESCE(r.appearances,0) appearances,
-                COALESCE(r.wins,0) wins,COALESCE(r.losses,0) losses,COALESCE(r.draws,0) draws FROM entrants e
-                LEFT JOIN ratings r ON r.entrant_id=e.id AND r.mode=? ORDER BY raw_elo DESC,e.name""", (initial_rating(mode), mode))]
-            completed = db.execute("SELECT count(*) FROM games WHERE status='complete' AND " + self._mode_predicate(mode)).fetchone()[0]
-        retired = self.retired_entrants()
-        reference = self.reference
+    def _online_leaderboard(self, db, mode):
+        """Cheap online snapshot for matchmaking diagnostics and HTTP cache validation."""
+        rows = [dict(row) for row in db.execute("""SELECT e.id entrant_id,e.name,e.kind,
+            COALESCE(json_extract(e.data,'$.category'),e.kind) category,
+            e.rowid registration_order,COALESCE(r.elo,?) raw_elo,COALESCE(r.games,0) games,COALESCE(r.rated_games,0) rated_games,COALESCE(r.appearances,0) appearances,
+            COALESCE(r.wins,0) wins,COALESCE(r.losses,0) losses,COALESCE(r.draws,0) draws FROM entrants e
+            LEFT JOIN ratings r ON r.entrant_id=e.id AND r.mode=? ORDER BY raw_elo DESC,e.name""", (initial_rating(mode), mode))]
+        completed = db.execute("SELECT count(*) FROM games WHERE status='complete' AND " + self._mode_predicate(mode)).fetchone()[0]
+        meta = {k: json.loads(v) for k, v in db.execute(
+            "SELECT key,value FROM meta WHERE key IN ('rating_reference','retired_entrants')")}
+        retired = meta.get('retired_entrants', {})
+        reference = meta['rating_reference']
         offset = next(row['raw_elo'] for row in rows if row['entrant_id'] == reference) if mode == '1v1' else 0.
-        disabled = self.disabled_policy_ids()
+        mean = math.fsum(row['raw_elo'] for row in rows) / len(rows) if mode == 'ffa' else None
+        disabled = self._disabled_policy_ids(db)
         for row in rows:
             row['elo'] = row['raw_elo'] - offset
-            if mode == '1v1' and row['kind'] != 'human':
-                row['rating_title'] = rating_title(row['elo'], row['rated_games'])
             if row['entrant_id'] in retired:
                 row['retired'] = True
             row['elo_ci'] = None
@@ -520,17 +561,33 @@ class CompetitionStore:
             row["provisional"] = row["rated_games"] < PROVISIONAL_GAMES
             if row['entrant_id'] in disabled:
                 row['disqualified'] = True
-        if not include_retired:
-            rows = [row for row in rows if not row.get("retired")]
         return {"mode": mode, "rating_mode": mode,
                 "player_counts": tuple(p for p in self.config.player_counts if (p == 2) == (mode == '1v1')),
                 "ranking": rows, "anchor": reference if mode == '1v1' else None,
                 "rating_model": 'egf-gor' if mode == '1v1' else 'codeforces',
-                "rating_offset": offset, "rating_mean": FFA_MEAN if mode == 'ffa' else None,
+                "rating_offset": offset, "rating_mean": mean,
                 "scale": CF_SCALE if mode == 'ffa' else None, "completed_games": completed}
 
-    def leaderboards(self, *, include_retired=False):
-        return {mode: self.leaderboard(mode, include_retired=include_retired) for mode in self.rating_modes()}
+    def leaderboard(self, mode=None, *, include_retired=False, resamples=DEFAULT_RESAMPLES):
+        mode = validate_mode(mode or self.default_mode())
+        return self.leaderboards(mode=mode, include_retired=include_retired, resamples=resamples)[mode]
+
+    def leaderboards(self, *, mode=None, include_retired=False, resamples=DEFAULT_RESAMPLES):
+        """Take one consistent snapshot, then release the reader before fitting."""
+        modes = self.rating_modes() if mode is None else (validate_mode(mode),)
+        if mode and mode not in self.rating_modes():
+            raise ValueError('requested rating pool is disabled')
+        with self.connect() as db:
+            online = {m: self._online_leaderboard(db, m) for m in modes}
+            results = {m: [] for m in modes}
+            query = "SELECT result FROM games WHERE status='complete'"
+            if mode:
+                query += ' AND ' + self._mode_predicate(mode)
+            for raw, in db.execute(query):
+                result = json.loads(raw)
+                results[rating_mode(result)].append(compact_result(result))
+        return {m: joint_ranking(online[m], results[m], include_retired=include_retired, resamples=resamples)
+                for m in modes}
 
     def matches(self, limit=50, offset=0, players=None, entrant=None, opponent=None,
                 *, include=None, exclude=None, mode=None, include_retired=True):
@@ -598,9 +655,9 @@ class CompetitionStore:
                 if db.execute("SELECT 1 FROM games WHERE status='live' LIMIT 1").fetchone():
                     raise ValueError('finish or abort live games before rebuilding ratings')
                 db.execute("DELETE FROM ratings")
-                for row in db.execute("SELECT result FROM games WHERE status='complete' ORDER BY sequence").fetchall():
-                    result = json.loads(row[0])
-                    self._score(db, result)
+                for row in db.execute("SELECT result,job_id FROM games WHERE status='complete' ORDER BY sequence").fetchall():
+                    result = json.loads(row['result'])
+                    self._score(db, result, row['job_id'])
                     db.execute("UPDATE games SET result=? WHERE id=?", (canonical(result), result["game_id"]))
                 db.execute("INSERT OR REPLACE INTO meta VALUES ('rating_revision',?)", (canonical(uuid.uuid4().hex),))
         return self.leaderboard()

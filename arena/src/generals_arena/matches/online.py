@@ -42,7 +42,7 @@ def play_online(spec, options, *, games=1, output=None, seed=42, max_decisions=N
     output = None if output is None else Path(output)
     if output is not None:
         output.mkdir(parents=True, exist_ok=False)
-    report = {'policy': entrant['name'], 'version': entrant['version'], 'requested_games': games,
+    report = {'policy': entrant['name'], 'requested_games': games,
               'completed_games': 0, 'wins': 0, 'losses': 0, 'status': 'running', 'games': []}
     def save():
         if output is not None:

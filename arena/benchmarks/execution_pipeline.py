@@ -106,7 +106,6 @@ def scheduler_case(repeat):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--compare',type=Path)
     parser.add_argument('--repeat',type=int,default=5)
     args = parser.parse_args()
@@ -120,8 +119,6 @@ def main():
         for row, before in zip(report['cases'],previous['cases'],strict=True):
             assert row['name']==before['name'] and row['checks']==before['checks'], 'actions, frames, results or ratings changed'
             row.update(identical=True,speedup=before['median_seconds']/row['median_seconds'])
-    args.output.parent.mkdir(parents=True,exist_ok=True)
-    args.output.write_text(json.dumps(report,indent=2)+'\n')
 
 
 if __name__ == '__main__':

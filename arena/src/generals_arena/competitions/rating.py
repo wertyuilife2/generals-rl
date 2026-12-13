@@ -12,6 +12,7 @@ from generals_arena.util import integer
 POLICY = 'gor-relative-codeforces-official-31.4.5-v10'
 MODES = ('1v1', 'ffa')
 PROVISIONAL_GAMES = 6
+PUBLICATION_REPEAT_MAPS = 25
 
 
 def validate_mode(mode):
@@ -25,6 +26,32 @@ def rating_mode(result):
     if not 2 <= count <= 8:
         raise ValueError('rating requires two to eight seats')
     return '1v1' if count == 2 else 'ffa'
+
+
+def weight_publication_plans(plans, target, exposure, *, available_opponents):
+    """Give rotations on the same scheduled map one shared rating weight."""
+    weights = {}
+    for plan in plans:
+        mode = rating_mode(plan)
+        opponents = tuple(sorted(set(plan['entrant_ids']) - {target}))
+        block = (mode, plan.get('map_seed', plan['game_id']), opponents)
+        if block not in weights:
+            seen = exposure[mode]
+            repeats = max((seen.get(key, 0) for key in opponents), default=0)
+            if available_opponents.issubset(opponents):
+                weights[block] = 1.
+            else:
+                weights[block] = (1 + repeats / PUBLICATION_REPEAT_MAPS)**-2
+            for key in opponents:
+                seen[key] = seen.get(key, 0) + 1
+        plan['rating_scale'] = weights[block]
+
+
+def _rating_weight(result):
+    scale = result.get('rating_scale', 1.)
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not 0 < scale <= 1:
+        raise ValueError('rating_scale must be greater than 0 and at most 1')
+    return scale / integer('rating_group_size', result.get('rating_group_size', 1), 1)
 
 
 def scores(result):
@@ -75,7 +102,7 @@ def score(ratings, result, games):
     keys = sorted(seats)
     places = scores(result)
     before = {key: ratings.get(key, initial_rating(mode)) for key in keys}
-    weight = 1 / integer('rating_group_size', result.get('rating_group_size', 1), 1)
+    weight = _rating_weight(result)
     changes = {}
     for key in keys:
         opponents = [other for other in keys if other != key]
@@ -122,8 +149,7 @@ def comparisons(result):
     for seat, key in enumerate(result['entrant_ids']):
         seats[key].append(seat)
     ids = sorted(seats)
-    rotations = integer('rating_group_size', result.get('rating_group_size', 1), 1)
-    weight = (1.0 if len(result['entrant_ids']) == 2 else .5) / (max(1, len(ids)-1)*rotations)
+    weight = _rating_weight(result) * (1.0 if len(result['entrant_ids']) == 2 else .5) / max(1, len(ids)-1)
     for index, left in enumerate(ids):
         for right in ids[index+1:]:
             score = sum((places[i] > places[j]) + .5*(places[i] == places[j])

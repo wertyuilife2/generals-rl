@@ -20,10 +20,12 @@ def prepare_entrant(spec, *, base_dir=Path(".")):
         raise ValueError("each entrant needs a nonempty name of at most 128 characters")
     common = {"name", "kind", "version", "execution"}
     allowed = {"baseline": {"policy"},
-               "custom": {"factory", "kwargs", "artifacts"}, "cpp": {"bundle"},
-               "package": {"bundle", "device"}}
+               "custom": {"factory", "kwargs", "artifacts"}, "cpp": {"bundle", "category", "source"},
+               "package": {"bundle", "device", "category"}}
     if kind not in allowed or set(spec) - common - allowed[kind]:
         raise ValueError(f"invalid entrant kind or unknown fields: {spec}")
+    if "category" in spec and spec["category"] != "baseline":
+        raise ValueError("the supported optional entrant category is baseline")
     version = spec.get("version", "")
     if not isinstance(version, str):
         raise ValueError("entrant version must be a string")
@@ -46,11 +48,18 @@ def prepare_entrant(spec, *, base_dir=Path(".")):
         implementation = {"generals_baselines": source_digest("generals_baselines")}
     elif kind == "cpp":
         from .native import bundle_info
-        bundle = artifact("bundle", spec["bundle"])
-        metadata = bundle_info(bundle)
-        if version and version != metadata['version']:
-            raise ValueError('C++ version must match the immutable bundle')
-        version = metadata['version']
+        if 'source' in spec:
+            from .artifacts import compile_source
+            metadata = bundle_info(compile_source(spec['source'], version))
+            version = metadata['version']
+            bundle = artifacts['bundle'] = spec['source']['path']
+            hashes['bundle'] = version
+        else:
+            bundle = artifact("bundle", spec["bundle"])
+            metadata = bundle_info(bundle)
+            if version and version != metadata['version']:
+                raise ValueError('C++ version must match the immutable bundle')
+            version = metadata['version']
         factory = 'generals_arena.policies.native:create_controller'
         kwargs = {'bundle': bundle}
         implementation = {'custom_version': version}
@@ -87,12 +96,26 @@ def prepare_entrant(spec, *, base_dir=Path(".")):
                 "kwargs": identity_kwargs, "implementation": implementation}
     # Validate JSON values before opening any output files.
     canonical(identity)
-    return {"entrant_id": digest(identity), **identity, "factory_kwargs": kwargs,
+    category = {"category": spec["category"]} if "category" in spec else {}
+    if "source" in spec:
+        category["source"] = spec["source"]
+    return {"entrant_id": "bot/" + name, **identity, **category, "factory_kwargs": kwargs,
             "artifact_paths": artifacts, "artifact_sha256": hashes, "execution": execution}
+
+
+def registration(entry):
+    """Only the installed deployment and its public name belong in the league."""
+    fields = ('entrant_id', 'name', 'kind', 'category', 'execution', 'factory',
+              'factory_kwargs', 'artifact_paths', 'source')
+    return {**{key: entry[key] for key in fields if key in entry}, 'version': entry['name']}
 
 
 def verify_artifacts(entrant):
     """Verify registered bytes and return package metadata when applicable."""
+    if 'source' in entrant:
+        from .artifacts import compile_source
+        compile_source(entrant['source'])
+        return None
     info = None
     for key, path in entrant["artifact_paths"].items():
         if key == "bundle" and entrant["kind"] == "package":
@@ -101,17 +124,30 @@ def verify_artifacts(entrant):
             actual = info["policy_id"]
         else:
             actual = file_digest(path)
-        if actual != entrant["artifact_sha256"][key]:
+        expected = entrant.get("artifact_sha256", {}).get(key)
+        if expected is not None and actual != expected:
             raise ValueError(f"artifact changed after registration: {entrant['name']}/{key}")
     return info
 
 
+def runtime_entrant(entrant):
+    if 'source' not in entrant:
+        return entrant
+    from .artifacts import compile_source
+    bundle = compile_source(entrant['source'])
+    runtime = {**entrant, 'factory_kwargs': {'bundle': bundle},
+               'artifact_paths': {'bundle': bundle}, 'artifact_sha256': {'bundle': file_digest(bundle)}}
+    del runtime['source']
+    return runtime
+
+
 def load_controller(entrant, rules=None, *, resources=None):
     """Load a controller; defer map validation when its rules are not known yet."""
+    entrant = runtime_entrant(entrant)
     kwargs = dict(entrant["factory_kwargs"])
     if entrant["kind"] == "cpp":
         # The native loader verifies the exact bytes it subsequently extracts.
-        kwargs["expected_sha256"] = entrant["artifact_sha256"]["bundle"]
+        kwargs["expected_sha256"] = entrant.get("artifact_sha256", {}).get("bundle") or file_digest(kwargs["bundle"])
         if resources is not None:
             from .native import load_resources
             key = kwargs['expected_sha256']

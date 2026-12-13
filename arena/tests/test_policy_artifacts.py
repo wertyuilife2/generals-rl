@@ -15,7 +15,7 @@ from generals_arena.util import file_digest
 from policy_test_utils import make_bundle
 
 
-def test_opaque_complete_bundle_is_portable_immutable_and_device_independent(tmp_path):
+def test_package_loads_from_its_installed_path_on_each_device(tmp_path):
     source = make_bundle(tmp_path/'source')
     expected = artifacts.validate_bundle(source)
     first = artifacts.snapshot_bundle(tmp_path/'catalog', source)
@@ -24,14 +24,14 @@ def test_opaque_complete_bundle_is_portable_immutable_and_device_independent(tmp
     second = artifacts.snapshot_bundle(tmp_path/'other', moved, device='cuda:0')
     assert first['kind'] == 'package'
     assert first['version'] == second['version'] == expected['policy_id']
-    assert artifacts.resolve_bundle(tmp_path/'catalog', first['version']) == first
-    shutil.rmtree(source)
+    assert Path(first['bundle']) == source.resolve()
     entry = prepare_entrant(first)
     assert load_controller(entry, MatchConfig()).player_id == 0
     verify_artifacts(entry)
-    (tmp_path/'catalog'/'policies'/first['version']/'actor.pt').write_bytes(b'changed')
+    (source/'actor.pt').write_bytes(b'changed')
     with pytest.raises(ValueError, match='SHA256'):
-        artifacts.resolve_bundle(tmp_path/'catalog', first['version'])
+        verify_artifacts(entry)
+    assert not (tmp_path/'catalog').exists()
 
 
 def test_declared_capabilities_are_generic_and_config_is_never_parsed(tmp_path):
@@ -57,15 +57,16 @@ def test_mutation_is_rejected_before_publication(tmp_path, role):
     assert not (tmp_path/'catalog').exists()
 
 
-def test_alias_cannot_silently_change_weights_or_code(tmp_path):
+def test_installed_package_can_update_without_creating_an_archive(tmp_path):
     source = make_bundle(tmp_path/'source')
     artifacts.snapshot_bundle(tmp_path/'catalog', source)
     (source/'actor.pt').write_bytes(b'new')
     manifest = json.loads((source/'manifest.json').read_text())
     manifest['artifacts']['weights']['sha256'] = file_digest(source/'actor.pt')
     (source/'manifest.json').write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match='alias'):
-        artifacts.snapshot_bundle(tmp_path/'catalog', source)
+    changed = artifacts.snapshot_bundle(tmp_path/'catalog', source)
+    assert changed['bundle'] == str(source.resolve())
+    assert not (tmp_path/'catalog').exists()
 
 
 def test_atomic_concurrent_import_is_idempotent(tmp_path):
@@ -73,7 +74,7 @@ def test_atomic_concurrent_import_is_idempotent(tmp_path):
     with ThreadPoolExecutor(max_workers=4) as pool:
         specs = list(pool.map(lambda _: artifacts.snapshot_bundle(tmp_path/'catalog', source), range(8)))
     assert all(spec == specs[0] for spec in specs)
-    assert len(list((tmp_path/'catalog'/'policies').iterdir())) == 1
+    assert not (tmp_path/'catalog').exists()
 
 
 @pytest.mark.parametrize('path', ['../outside', '/outside', 'policy/../weights', 'actor.pt/child'])
@@ -118,7 +119,7 @@ def test_selection_uses_an_explicit_archive_path_and_supplied_entries(tmp_path):
         artifacts.select_policy(directory, source, parameters={})
 
 
-def test_native_snapshot_is_path_based_immutable_and_selectable(tmp_path):
+def test_native_registration_tracks_the_installed_source(tmp_path):
     source = tmp_path/'policy.cpp'
     example = Path(__file__).resolve().parents[1]/'examples'/'cpp_wait'/'policy.cpp'
     source.write_bytes(example.read_bytes())
@@ -126,14 +127,12 @@ def test_native_snapshot_is_path_based_immutable_and_selectable(tmp_path):
     first = artifacts.snapshot_policy(directory, source)
     assert artifacts.snapshot_policy(directory, source) == first
     entry = prepare_entrant(first)
-    assert artifacts.select_policy(directory, 'policy/' + first['version']) == first
-    assert artifacts.select_policy(directory, '@' + entry['name'], entries={entry['entrant_id']: entry}) == {**first, 'execution': entry['execution']}
-    source.write_text(source.read_text()+'\n// a new source version\n')
+    selected = artifacts.select_policy(directory, '@' + entry['name'], entries={entry['entrant_id']: entry})
+    assert selected['source']['path'] == str(source)
+    source.write_text(source.read_text()+'\n// an updated installed source\n')
     assert artifacts.snapshot_policy(directory, source)['version'] != first['version']
-    with Path(first['bundle']).open('ab') as stream:
-        stream.write(b'changed')
-    with pytest.raises(ValueError, match='changed'):
-        artifacts.select_policy(directory, 'policy/' + first['version'])
+    assert prepare_entrant(selected)['entrant_id'] == entry['entrant_id']
+    assert not directory.exists()
 
 
 def test_failed_rule_admission_closes_the_created_controller(tmp_path, monkeypatch):
@@ -152,3 +151,14 @@ def test_failed_rule_admission_closes_the_created_controller(tmp_path, monkeypat
     with pytest.raises(ValueError, match='unsupported geometry'):
         load_controller(entry, MatchConfig())
     assert closed == [True]
+
+
+def test_registered_package_baseline_keeps_its_identity_and_execution_limits(tmp_path):
+    source = make_bundle(tmp_path/'source')
+    spec = {**artifacts.snapshot_bundle(tmp_path/'catalog', source), 'name': 'external-baseline',
+            'execution': {'decision_budget_ms': 125, 'decision_timeout_ms': 250}}
+    entry = prepare_entrant({**spec, 'category': 'baseline'})
+    assert entry['entrant_id'] == prepare_entrant(spec)['entrant_id']
+    selected = artifacts.select_policy(tmp_path/'catalog', 'baseline/external-baseline',
+                                       entries={entry['entrant_id']: entry})
+    assert prepare_entrant(selected) == entry

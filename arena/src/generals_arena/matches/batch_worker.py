@@ -1,6 +1,5 @@
 """Serial native batches with a shared action journal; no per-tick IPC."""
 import mmap
-import multiprocessing
 import os
 from pathlib import Path
 import signal
@@ -11,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from generals_arena.policies import native
-from .worker import Journal, MatchWorker, _process_lifecycle
+from .worker import Journal, MatchWorker, _process_lifecycle, spawn_worker
 from .game import close_game, failure
 from .resources import cpu_slot
 
@@ -156,17 +155,14 @@ class BatchWorker:
         self.process = self.connection = None
         self._sent_maps = set()
         self._journal = None
+        self._policy_cache = None
 
     def _start(self):
         with _process_lifecycle:
             if self.process is not None and self.process.is_alive():
                 return
             self._stop_process()
-            context = multiprocessing.get_context('spawn')
-            self.connection, child = context.Pipe()
-            self.process = context.Process(target=_child, args=(child,), daemon=True)
-            self.process.start()
-            child.close()
+            self.process, self.connection, self._policy_cache = spawn_worker(_child)
 
     def _stop_process(self):
         self._sent_maps.clear()
@@ -177,6 +173,8 @@ class BatchWorker:
                 self.process.join()
                 self.connection.close()
                 self.process = self.connection = None
+                self._policy_cache.cleanup()
+                self._policy_cache = None
 
     def close(self):
         self._stop_process()

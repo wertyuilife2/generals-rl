@@ -45,13 +45,15 @@ def test_cli_can_show_each_pool_or_both_without_an_unified_score(league, capsys)
     report = json.loads(capsys.readouterr().out)
     assert set(report) == {'1v1', 'ffa'}
     assert report['1v1']['completed_games'] == report['ffa']['completed_games'] == 1
-    assert report['1v1']['rating_model'] == 'egf-gor'
-    assert report['ffa']['rating_model'] == 'codeforces'
+    assert report['1v1']['rating_model'] == 'bradley-terry'
+    assert report['ffa']['rating_model'] == 'plackett-luce'
+    assert report['1v1']['online_rating_model'] == 'egf-gor'
+    assert report['ffa']['online_rating_model'] == 'codeforces'
     assert main(['league', 'leaderboard', str(league.directory), '--mode', 'ffa', '--json']) == 0
     assert set(json.loads(capsys.readouterr().out)) == {'ffa'}
     assert main(['league', 'leaderboard', str(league.directory)]) == 0
     text = capsys.readouterr().out
-    assert '1v1 / egf-gor' in text and 'ffa / codeforces' in text and 'mean 1000' in text
+    assert '1v1 / bradley-terry' in text and 'ffa / plackett-luce' in text and 'mean 1000' in text
     with pytest.raises(SystemExit) as error:
         main(['league', 'rebuild', str(league.directory), '--current-policy'])
     assert error.value.code == 2
@@ -82,7 +84,14 @@ def test_api_and_web_use_explicit_rating_pools_without_changing_game_controls(le
         assert duel['anchor'] == league.reference and ffa['anchor'] is None
         assert json.loads(request('/api/leaderboard')) == duel
         assert duel['completed_games'] == ffa['completed_games'] == 1
-        assert sum(row['elo'] for row in ffa['ranking']) / len(ffa['ranking']) == pytest.approx(1000.)
+        fitted = [r['elo'] for r in ffa['ranking'] if r['rank'] is not None]
+        assert len(fitted) == 2 and sum(fitted) / len(fitted) == pytest.approx(1000.)
+        for report in (duel, ffa):
+            board = league.leaderboard(report['rating_mode'])
+            assert report['rating_model'] == board['rating_model']
+            assert report['resamples'] == 500
+            for actual, expected in zip(report['ranking'], board['ranking'], strict=True):
+                assert {k: actual[k] for k in expected} == expected
         with pytest.raises(HTTPError) as error:
             request('/api/leaderboard?mode=all')
         assert error.value.code == 400

@@ -8,6 +8,7 @@ import sys
 import time
 
 from generals_arena.competitions.rating import MODES
+from generals_arena.competitions.batch_ratings import DEFAULT_RESAMPLES
 from generals_arena.competitions.config import DEFAULT_LEAGUE
 
 
@@ -27,10 +28,23 @@ def league_command(args):
     from generals_arena.competitions.config import LeagueConfig
     from generals_arena.competitions.jobs import run_jobs
     from generals_arena.competitions.store import CompetitionStore
+    if args.action == "leaderboard":
+        if args.batch:
+            from generals_arena.competitions.batch_ratings import batch_leaderboards
+            reports = batch_leaderboards(args.directory, args.mode, include_retired=args.all,
+                                         resamples=args.resamples)
+        else:
+            reports = CompetitionStore(args.directory).leaderboards(
+                mode=args.mode, include_retired=args.all, resamples=args.resamples)
+        if args.json:
+            print(json.dumps(reports, ensure_ascii=False, indent=2, allow_nan=False))
+        else:
+            print_batch_boards(reports)
+        return
     if args.action == "init":
         config = json.loads(args.config.read_text()) if args.config else {}
         store = CompetitionStore.create(args.directory, LeagueConfig(**config))
-        labels = {'1v1': '1v1 GoR relative to WAIT', 'ffa': 'FFA Codeforces mean 1000'}
+        labels = {'1v1': '1v1 Bradley-Terry relative to WAIT', 'ffa': 'FFA Plackett-Luce mean 1000'}
         print(f"League initialized: {store.directory} ({'; '.join(labels[mode] for mode in store.rating_modes())})")
         return
     store = CompetitionStore(args.directory)
@@ -60,17 +74,31 @@ def league_command(args):
         from generals_arena.competitions.submission import refresh_publications
         refresh_publications(store)
         print("Ratings rebuilt from completed matches.")
-    else:
-        reports = {args.mode: store.leaderboard(args.mode, include_retired=args.all)} if args.mode else store.leaderboards(include_retired=args.all)
-        if args.json:
-            print(json.dumps(reports, ensure_ascii=False, indent=2))
-        else:
-            for mode, report in reports.items():
-                reference = (next(row['name'] for row in report['ranking'] if row['anchor']) + ' = 0'
-                             if mode == '1v1' else 'mean 1000')
-                print(f"{mode} / {report['rating_model']} / {report['completed_games']} games / {reference}")
-                for row in report["ranking"]:
-                    print(f"{row['name']:<28} {row['elo']:>8.1f}  {row['games']:>6} games")
+
+
+def print_batch_boards(reports):
+    for mode, report in reports.items():
+        reference = ('mean 1000' if mode == 'ffa' else
+                     next(r['name'] for r in [*report['ranking'], *report['unranked']]
+                          if r['entrant_id'] == report['anchor']) + ' = 0')
+        print(f"{mode} / {report['rating_model']} / {report['fitted_games']} games / "
+              f"{report['maps']} maps / {report['partial_groups']} partial rotations / {reference}")
+        for row in report['ranking']:
+            if row['rating'] is None:
+                continue
+            suffix = ' provisional' if row['provisional'] else ''
+            if row['one_sided']:
+                suffix += ' (one-sided results)'
+            if row.get('rating_interval'):
+                lo, hi = row['rating_interval']
+                suffix += f"  95% map interval [{lo:.1f}, {hi:.1f}]"
+            if row.get('gap_to_first_interval'):
+                lo, hi = row['gap_to_first_interval']
+                suffix += f"  first minus player [{lo:.1f}, {hi:.1f}]"
+            print(f"{row['rank'] or '-':>3}  {row['name']:<28} {row['rating']:>8.1f} "
+                  f"{row['games']:>6} games  {row['maps']:>5} maps{suffix}")
+        for row in report['unranked']:
+            print(f"  -  {row['name']:<28} {row['reason']}")
 
 
 def match_mode_command(args):
@@ -215,6 +243,9 @@ def main(argv=None):
     ranking.add_argument("directory", type=Path)
     ranking.add_argument("--json", action="store_true")
     ranking.add_argument("--all", action="store_true", help="include retired entrants")
+    ranking.add_argument("--batch", action="store_true", help="compact read-only ranking without online metadata")
+    ranking.add_argument("--resamples", type=int, default=DEFAULT_RESAMPLES,
+                         help="map bootstrap draws for ranking intervals (default 500, zero disables)")
     for action in ("retire", "restore"):
         roster = actions.add_parser(action)
         roster.add_argument("directory", type=Path)
@@ -292,7 +323,6 @@ def add_submission_commands(commands):
     play.add_argument('--max-ticks', type=int, help='private-game tick limit; defaults to official rules')
     play.add_argument('--params', type=Path, help='fixed JSON parameters for all source-path players')
     play.add_argument('--device', help='override packaged policy device; otherwise use registered device')
-    play.add_argument('--output', type=Path, help='optional report and replay database export directory')
     play.add_argument('--league', type=Path, default=DEFAULT_LEAGUE)
     play.add_argument('--workers', type=worker_argument, default="auto", help='parallel games: 1–32 or auto (default: auto)')
     configure = commands.add_parser('configure', help='change a registered AI execution limits for future matches')
@@ -340,7 +370,7 @@ def submission_command(args):
                     raise ValueError('limit override must be PLAYER=MS and match a --player selector')
                 overrides.setdefault(selector, {})[key] = duration(limit, allow_off=key == 'decision_timeout_ms')
         report = run(args.player, league=args.league, size=args.size, games=args.games, seed=args.seed,
-                     output=args.output, parameters=parameters, max_ticks=args.max_ticks,
+                     parameters=parameters, max_ticks=args.max_ticks,
                      progress=progress, workers=args.workers, device=args.device, execution=overrides)
     else:
         report = status(args.league)

@@ -1,5 +1,7 @@
 # Generals 游戏环境
 
+项目数据目录 `outputs/` 只保留 Arena 主榜数据库 `arena/main/league.sqlite3`（含 SQLite 运行时辅助文件）和 `online/` 中的线上对局记录。私测、预检和性能实验使用系统临时目录，结束后清理，结果输出到终端。Arena 从登记的源码或策略包路径运行，按公开名称维护成绩，不归档策略快照、版本变更历史或 SHA-256 指纹。
+
 2–8 人 Generals 对战，支持 Arena 网页游玩、四种基础 AI、无界面模拟及 CPU/CUDA/MPS 批量环境。游戏环境位于 `env/`，四种手写策略独立放在 `baselines/`，强化学习代码位于 `rl/`，跨策略/版本的对战与 Elo 排名位于 `arena/`。
 
 当前规则固定为 2026-10-28 核查的官网 **31.4.5 普通 1v1 / FFA**；默认使用官方随机地图。RL 暂限 1v1，训练和评估均默认在 2048 tick 截断。规则变化及验证范围见[实施记录](doc/official_rules_alignment.md)。历史模型、Elo 和性能报告对应旧规则，不能直接沿用到当前版本。
@@ -44,8 +46,8 @@ generals-arena serve outputs/arena/main --port 8086 --no-worker
 
 打开 http://localhost:8086 查看榜单、录像或参加人类对局。新建联赛尚无比赛记录，需要先按 Arena 文档登记对手并运行评测。
 `outputs/arena/native_1000` 是使用旧源码和评分规则的本地历史结果，不是上述命令生成的数据。
-评分按人数分成独立的 1v1 GoR 与 FFA Codeforces 两池，允许重复 AI 实例。新算法默认增量评测 1000 局，C++ 研究评测支持多进程单局并行。
-1v1 展示相对 WAIT 的 GoR；FFA 保持全池均值 1000。
+正式榜按人数分成独立的 1v1 Bradley–Terry 与 FFA Plackett–Luce 两池，允许重复 AI 实例。新算法默认增量评测 1000 局，C++ 研究评测支持多进程单局并行。
+正式榜使用全部赛果按地图联合估分，1v1 以 WAIT 为零点，FFA 拟合池均值为 1000。逐局 GoR 和 Codeforces 分数用于匹配。
 固定尺寸 RL 模型使用兼容的联赛配置；导出的策略包负责特征、记忆和推理，Arena 只管理通用包和比赛。
 Arena 的循环赛、持续联赛和训练评估共用比赛执行、结果、回放与评分基础。
 训练原子保存 checkpoint、导出策略包，调用 Arena 的 CPU/GPU 批量评估。当前默认使用官方随机地图上的 baseline＋WAIT 面板；最终候选相互对战后共同评分，并输出胜率矩阵与 best。旧 9×9 校准池不再作为默认，本轮不运行新校准实验；

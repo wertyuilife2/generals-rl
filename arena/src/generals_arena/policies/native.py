@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 import numpy as np
@@ -41,13 +42,26 @@ def decision_timeout(details):
     return details.get('kind') == 'timeout' and details.get('phase') == 'decision'
 
 
+# Coordinators own the lifetime of extracted policies, including those used
+# in children that a decision watchdog may terminate without running cleanup.
+_runtime_scratch = None
+_cache_root = None
+_cache_lock = threading.Lock()
+
+
 def _private_cache():
-    root = Path(tempfile.gettempdir()) / f'generals-arena-policies-{os.getuid()}'
-    root.mkdir(mode=0o700, exist_ok=True)
-    info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError('policy cache must be a private owned directory')
-    return root
+    global _runtime_scratch, _cache_root
+    if _cache_root is None:
+        with _cache_lock:
+            if _cache_root is None:
+                _runtime_scratch = tempfile.TemporaryDirectory(prefix='generals-arena-runtime-')
+                _cache_root = Path(_runtime_scratch.name)
+    return _cache_root
+
+
+def use_worker_cache(directory):
+    global _cache_root
+    _cache_root = Path(directory)
 
 
 def source_identity(directory, parameters=None):

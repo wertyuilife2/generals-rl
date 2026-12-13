@@ -16,7 +16,6 @@ from generals_arena.util import digest
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fixture', type=Path)
-    parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--compare', type=Path)
     parser.add_argument('--workers', type=int, default=8)
     args = parser.parse_args()
@@ -74,7 +73,6 @@ def main():
             assert reference['fixture_sha256'] == report['fixture_sha256']
             assert reference['checks'] == checks, 'Actions or outcomes changed'
             report.update(identical=True, speedup=reference['seconds']/elapsed)
-        args.output.write_text(json.dumps(report, indent=2)+'\n')
         print(json.dumps({k:v for k,v in report.items() if k!='checks'}, indent=2))
 
 

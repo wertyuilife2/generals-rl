@@ -13,13 +13,13 @@ export function nextCondition(condition) {
 }
 
 // Keep a series' hue stable when entrants are added, retired or reordered.
-export function entrantColor({name, kind}) {
+export function entrantColor({name, kind, category = kind}) {
   const match = kind === 'human' ? null : name.match(/^(.+)-v(0|[1-9][0-9]*)$/);
   const series = match ? match[1] : name;
   const version = match ? Number(match[2]) : 0;
   if (kind !== 'human' && name.toUpperCase() === 'WAIT')
     return {series:'WAIT', version, hue:0, color:'#999999'};
-  if (kind === 'baseline') return {series:'baseline', version, hue:0, color:'#ffffff'};
+  if (category === 'baseline') return {series:'baseline', version, hue:0, color:'#ffffff'};
   let hash = 2166136261;
   for (const character of series.toLowerCase()) hash = Math.imul(hash ^ character.codePointAt(0), 16777619);
   const hue = (hash >>> 0) % 360;

@@ -168,7 +168,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--league', type=Path, required=True)
     parser.add_argument('--entrant', required=True)
-    parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--compare', type=Path)
     parser.add_argument('--repeat', type=int, default=7)
     args = parser.parse_args()
@@ -185,8 +184,6 @@ def main():
         for row, old in zip(report['cases'], before['cases'], strict=True):
             assert row['name'] == old['name'] and row['checks'] == old['checks'], row['name']
             row['speedup'] = old['median_ms'] / row['median_ms']
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps({row['name']: round(row['median_ms'], 4) for row in report['cases']}), flush=True)
 
 

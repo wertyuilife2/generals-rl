@@ -22,6 +22,7 @@ class RatingUncertainty:
         self.mode = validate_mode(mode)
         self.seen, self.games = set(), set()
         self.pairs, self.blocks = Counter(), Counter()
+        self.publication_pairs, self.publication_blocks = Counter(), Counter()
 
     def add(self, result, job_id=None):
         if rating_mode(result) != self.mode:
@@ -30,20 +31,29 @@ class RatingUncertainty:
         if len(ids) < 2 or result['game_id'] in self.games:
             return
         self.games.add(result['game_id'])
+        target = result.get('rating_target')
         block = ((job_id, result['map_seed'], canonical(result['map']), ids)
                  if 'map_seed' in result and not result.get('human') else result['game_id'])
         if block not in self.seen:
             self.seen.add(block)
-            self.blocks.update(ids)
+            if target is None:
+                self.blocks.update(ids)
+            else:
+                self.publication_blocks[target] += 1
         for left, right, weight, _ in comparisons(result):
-            self.pairs[left, right] += weight
+            if target is None:
+                self.pairs[left, right] += weight
+            elif target == left:
+                self.publication_pairs[target, right] += weight
+            elif target == right:
+                self.publication_pairs[target, left] += weight
 
     def annotate(self, report):
         if report['rating_mode'] != self.mode:
             raise ValueError('report belongs to a different rating pool')
         rows = {row['entrant_id']: row for row in report['ranking']}
         for key, row in rows.items():
-            row.update(elo_ci=None, ci_blocks=self.blocks[key])
+            row.update(elo_ci=None, ci_blocks=self.blocks[key] + self.publication_blocks[key])
         mean_pool = self.mode == 'ffa'
         anchor = report['anchor'] if not mean_pool else None
         if not mean_pool and anchor not in rows:
@@ -95,13 +105,25 @@ class RatingUncertainty:
                     variance = np.diag(covariance)
             except np.linalg.LinAlgError:
                 pass  # Relative origins of disconnected pools are unidentified.
+        conditional = Counter()
+        for (target, opponent), weight in self.publication_pairs.items():
+            if target in rows and opponent in rows:
+                a, b = rows[target]['raw_elo'], rows[opponent]['raw_elo']
+                p = probability(self.mode, a, b)
+                conditional[target] += weight * p * (1-p) * slope(self.mode, a)**2
         for key, row in rows.items():
+            method = 'mode-fisher-independent-maps-v3'
             if key == anchor:
                 error = 0.0
             elif variance is not None and key in indices and self.blocks[key] >= PROVISIONAL_GAMES:
                 error = 1.959963984540054 * math.sqrt(max(0, variance[indices[key]]))
+                row['ci_blocks'] = self.blocks[key]
+            elif self.publication_blocks[key] >= PROVISIONAL_GAMES and conditional[key] > 0:
+                error = 1.959963984540054 / math.sqrt(conditional[key])
+                row['ci_blocks'] = self.publication_blocks[key]
+                method = 'mode-fisher-fixed-opponents-v1'
             else:
                 continue
             if math.isfinite(error):
                 row['elo_ci'] = {'level': .95, 'lower': row['elo']-error, 'upper': row['elo']+error,
-                    'half_width': error, 'method': 'mode-fisher-independent-maps-v3'}
+                    'half_width': error, 'method': method}

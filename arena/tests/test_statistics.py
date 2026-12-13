@@ -133,7 +133,9 @@ def test_confidence_coverage_and_totals_are_isolated_by_rating_mode(tmp_path):
     ffa = LeaderboardStatistics(store, 'ffa').leaderboard()
     duels = LeaderboardStatistics(store, '1v1').leaderboard()
     assert ffa['completed_games'] == 6 and duels['completed_games'] == 0
-    assert all(row['ci_blocks'] == 6 and row['elo_ci'] is not None for row in ffa['ranking'])
+    assert all(row['ci_blocks'] == 6 for row in ffa['ranking'])
+    assert [row['one_sided'] for row in ffa['ranking']] == [True, False, True]
+    assert [row['elo_ci'] is None for row in ffa['ranking']] == [True, False, True]
     assert all(row['ci_blocks'] == 0 and row['win_rate'] is None for row in duels['ranking'])
     assert all(row['elo_ci'] is None for row in duels['ranking'] if not row['anchor'])
 

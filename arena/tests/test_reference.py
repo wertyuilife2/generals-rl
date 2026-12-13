@@ -67,7 +67,8 @@ def test_wait_display_is_zero_while_raw_rating_and_display_offset_move(tmp_path)
     assert next(row for row in store.leaderboard()["ranking"] if row["anchor"])["elo"] == 0
     report = store.leaderboard()
     idle_row = next(row for row in report['ranking'] if row['entrant_id'] == idle)
-    assert idle_row['elo'] == after[idle] - after[reference]
+    assert idle_row['online_elo'] == after[idle] - after[reference]
+    assert idle_row['elo'] is None and idle_row['unranked_reason'] == 'disconnected'
     record = store.replay('calibration')
     assert store.rebuild() == report
     assert store.replay('calibration') == record
@@ -101,11 +102,11 @@ def test_wait_uses_ordinary_opponent_pool_in_both_modes_and_human_games(tmp_path
         assert store.reference in plan['entrant_ids'] and len(plan['entrant_ids']) == players
 
 
-def test_explicit_wait_seats_work_after_private_directory_is_renamed(tmp_path):
+def test_explicit_wait_seats_work_after_private_directory_is_renamed(inspect_trial, tmp_path):
     store = league(tmp_path)
     report = run(['baseline/wait','baseline/wait'], league=store.directory, games=2)
     assert report['ok'] and report['completed_games'] == 2
-    private = CompetitionStore(report['league_directory'])
+    private = inspect_trial(report)
     assert private.entrants()[private.reference]['name'] == 'WAIT'
     for match in private.matches()['matches']:
         assert match['entrant_ids'] == [private.reference]*2

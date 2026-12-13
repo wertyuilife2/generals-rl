@@ -103,7 +103,7 @@ def make_server(store, host="127.0.0.1", port=8086):
                                   "league_id": digest(str(store.directory.resolve())),
                                   "rules_id": store.manifest["rules_id"],
                                   "entrants": [{**{k: e[k] for k in ("entrant_id", "name", "kind", "version")},
-                                                "disqualified": e["entrant_id"] in disabled}
+                                                "category": e.get("category", e["kind"]), "disqualified": e["entrant_id"] in disabled}
                                                for e in entries.values() if e["entrant_id"] not in retired],
                                   "map_ranges": {p: store.config.side_range(p) for p in store.config.player_counts},
                                   "jobs": [job for job in store.jobs() if job["entrant_id"] not in retired], "worker_error": arena.worker_error})

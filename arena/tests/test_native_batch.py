@@ -103,7 +103,14 @@ def test_hard_timeout_only_forfeits_its_lane_and_seat_and_other_matches_complete
 
 
 @pytest.mark.parametrize('execution', ['isolated', 'batch'])
-def test_training_budget_survives_timeout_recovery_without_changing_arena_default(tmp_path, execution):
+def test_training_budget_survives_timeout_recovery_without_changing_arena_default(tmp_path, execution, monkeypatch):
+    from generals_arena.policies import native
+    child_temp = tmp_path / 'system-temp'
+    parent_cache = tmp_path / 'coordinator'
+    child_temp.mkdir()
+    parent_cache.mkdir()
+    monkeypatch.setenv('TMPDIR', str(child_temp))
+    monkeypatch.setattr(native, '_private_cache', lambda: parent_cache)
     entry = policy(tmp_path, '''
     if(s.seed==42 && o->tick==2) { for(;;) {} }
     if(s.seed==7) std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -116,6 +123,8 @@ def test_training_budget_survives_timeout_recovery_without_changing_arena_defaul
     for limit, options in ((50, {'decision_limit_ms': 50}), (10, {})):
         with MatchRunner(entries, max_ticks=6, execution=execution, **options) as runner:
             results, _ = runner.run(schedule)
+        assert not list(child_temp.glob('generals-arena-runtime-*'))
+        assert not list(parent_cache.glob('policy-worker-*'))
         assert all('policy_error' not in row for row in results)
         assert [e['seat'] for e in results[0]['forfeits']] == ([1] if limit == 50 else [0, 1])
         assert [e['seat'] for e in results[1].get('forfeits', [])] == ([] if limit == 50 else [0])

@@ -156,7 +156,6 @@ def main():
     parser.add_argument('--threads', type=int, nargs='+', default=[1, 2, 4, 8])
     parser.add_argument('--native-only-batch-sizes', type=int, nargs='*', default=[],
                         help='additional larger batches, compare OpenMP thread counts without Python timing')
-    parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     if args.repeats < 1 or min(args.batch_sizes + args.threads + args.native_only_batch_sizes) < 1:
         parser.error('repeats, batch sizes and threads must be positive')
@@ -179,9 +178,7 @@ def main():
         print(f'full {result["players"]}p: {result["median_seconds"]}', file=sys.stderr, flush=True)
     report['step_only'] = step_only(trace, args.batch_sizes, args.threads, args.repeats,
                                    args.native_only_batch_sizes)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n')
-    print(f'Saved verified benchmark: {args.output}')
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == '__main__':

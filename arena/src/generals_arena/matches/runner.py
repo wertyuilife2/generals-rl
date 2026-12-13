@@ -96,7 +96,9 @@ class MatchRunner:
             raise ValueError("device must be cpu, cuda, or cuda:N")
         if execution not in ("batch", "isolated"):
             raise ValueError("execution must be 'batch' or 'isolated'")
-        self.entries, self.max_ticks = entries, max_ticks
+        from generals_arena.policies.entries import runtime_entrant
+        self.entries = {key: runtime_entrant(entry) for key, entry in entries.items()}
+        self.max_ticks = max_ticks
         self.decision_limit_ms = decision_limit_ms
         self.backend, self.device = backend, device
         self.batch_size, self.cpu_threads = batch_size, cpu_threads

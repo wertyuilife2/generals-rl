@@ -55,7 +55,7 @@ def test_returned_over_budget_action_forfeits_with_or_without_watchdog(tmp_path,
     assert event['hard_timeout_ns'] == (None if hard is None else hard * 1_000_000)
 
 
-def test_private_override_is_recorded_without_changing_registration(tmp_path):
+def test_private_override_is_recorded_without_changing_registration(inspect_trial, tmp_path):
     from generals_arena.competitions.private import run
     store = CompetitionStore.create(tmp_path/'league', LeagueConfig(max_ticks=3))
     entry = store.register(dict(name='random', kind='baseline', policy='random'))
@@ -67,14 +67,14 @@ def test_private_override_is_recorded_without_changing_registration(tmp_path):
     assert random['timing']['limit_ns'] == 20_000_000
     assert random['timing']['hard_timeout_ns'] is None
     assert store.entrants()[entry['entrant_id']]['execution']['decision_timeout_ms'] == 100
-    private = CompetitionStore(report['league_directory'])
+    private = inspect_trial(report)
     import json
     with private.connect() as db:
         result = json.loads(db.execute('SELECT result FROM games LIMIT 1').fetchone()[0])
     assert result['decision_limits'][0] == dict(decision_budget_ms=20, decision_timeout_ms=None)
 
 
-def test_same_strategy_seat_overrides_follow_rotations(tmp_path):
+def test_same_strategy_seat_overrides_follow_rotations(inspect_trial, tmp_path):
     from generals_arena.competitions.private import run
     import json
     store = CompetitionStore.create(tmp_path/'league', LeagueConfig(max_ticks=2))
@@ -82,6 +82,6 @@ def test_same_strategy_seat_overrides_follow_rotations(tmp_path):
     report = run(['@random', 'baseline/random'], league=store.directory, games=2, size='15x15', workers=1,
                  execution={'@random': {'decision_budget_ms': 20, 'decision_timeout_ms': 100}})
     assert report['ok']
-    with CompetitionStore(report['league_directory']).connect() as db:
+    with inspect_trial(report).connect() as db:
         results = [json.loads(row[0]) for row in db.execute('SELECT result FROM games ORDER BY rowid')]
     assert [[v['decision_budget_ms'] for v in r['decision_limits']] for r in results] == [[20, 10], [10, 20]]

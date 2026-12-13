@@ -6,6 +6,7 @@ import fcntl
 from importlib.util import find_spec
 import json
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -79,7 +80,12 @@ def integer(name, value, minimum=0):
 def process_lock(directory, name, *, blocking=False):
     """Lock a managed directory; OS locks release automatically on process exit."""
     directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
+    if not directory.parent.name.startswith('arena-trial-'):
+        # A league may persist only its SQLite database. The same resolved
+        # directory and name must map to one lock across all local processes.
+        name = digest([str(directory.resolve()), name]) + '.lock'
+        directory = Path(tempfile.gettempdir()) / f'generals-arena-locks-{os.getuid()}'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / name).open('a') as stream:
         flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
         try:

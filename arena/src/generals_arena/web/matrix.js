@@ -36,7 +36,7 @@ export function renderMatrix(host, matrix, rows, playerName, openMatchup) {
   const order = matrix.entrant_ids.map((id,index)=>{
     const entry = entries.get(id) || {name:id};
     const {series,version} = entrantColor(entry);
-    const group = series === 'WAIT' ? 2 : entry.kind === 'baseline' ? 1 : 0;
+    const group = series === 'WAIT' ? 2 : series === 'baseline' ? 1 : 0;
     const baseline = baselineOrder.get(entry.name.replace(/-v\d+$/,'')) ?? baselineOrder.size;
     return {id,index,entry,series,version,group,baseline};
   }).sort((a,b)=>a.group-b.group

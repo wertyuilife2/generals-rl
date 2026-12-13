@@ -2,12 +2,10 @@
 import json
 from pathlib import Path
 import re
-import shutil
-import tempfile
-from zipfile import ZipFile
+import threading
 
-from generals_arena.util import canonical, digest, file_digest, process_lock, write_json
-from .code import load_policy_factory, policy_digest, snapshot_policy_code
+from generals_arena.util import canonical, digest, file_digest
+from .code import load_policy_factory, policy_digest
 
 
 SCHEMA_VERSION = 1
@@ -154,54 +152,19 @@ def validate_bundle(bundle):
             "name": manifest["name"], "manifest": manifest, "paths": paths}
 
 
-def _spec(root, info, device):
-    if not isinstance(device, str) or not re.fullmatch(r"cpu|cuda(?::\d+)?", device):
-        raise ValueError("policy device must be cpu or cuda[:index]")
-    return {"name": info["name"], "kind": "package", "version": info["policy_id"],
-            "bundle": str(root / "policies" / info["policy_id"]), "device": device}
+def resolve_bundle(directory, policy_id, *, device='cpu'):
+    from generals_arena.competitions.store import CompetitionStore
+    return _resolve_policy(directory, policy_id, device=device,
+                           entries=CompetitionStore(directory).entrants())
 
 
-def resolve_bundle(directory, policy_id, *, device="cpu"):
-    if not isinstance(policy_id, str) or not re.fullmatch(r"[a-f0-9]{64}", policy_id):
-        raise ValueError("policy_id must be a full lowercase SHA256")
-    root = Path(directory).resolve()
-    info = validate_bundle(root / "policies" / policy_id)
-    if info["policy_id"] != policy_id:
-        raise ValueError("policy snapshot identity changed")
-    return _spec(root, info, device)
-
-
-def snapshot_bundle(directory, bundle, *, device="cpu"):
-    """Atomically import complete immutable bytes, preserving alias ownership."""
+def snapshot_bundle(directory, bundle, *, device='cpu'):
+    """Validate the installed package in place. The league stores its identity."""
+    if not isinstance(device, str) or not re.fullmatch(r'cpu|cuda(?::\d+)?', device):
+        raise ValueError('policy device must be cpu or cuda[:index]')
     info = validate_bundle(bundle)
-    root = Path(directory).resolve()
-    spec = _spec(root, info, device)
-    root.mkdir(parents=True, exist_ok=True)
-    with process_lock(root, ".registry.lock", blocking=True):
-        for path in root.glob("policies/*/manifest.json"):
-            previous = load_manifest(path)
-            if previous["name"] == info["name"] and path.parent.name != info["policy_id"]:
-                raise ValueError("policy alias already identifies a different bundle; choose a new name")
-        parent = root / "policies"
-        parent.mkdir(exist_ok=True)
-        target = parent / info["policy_id"]
-        if target.exists() or target.is_symlink():
-            return resolve_bundle(root, info["policy_id"], device=device)
-        with tempfile.TemporaryDirectory(prefix=".package-", dir=parent) as temporary:
-            staged = Path(temporary) / "bundle"
-            staged.mkdir()
-            for role, artifact in info["manifest"]["artifacts"].items():
-                target_path = staged / artifact["path"]
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                if role == "code":
-                    snapshot_policy_code(info["paths"][role], target_path)
-                else:
-                    shutil.copyfile(info["paths"][role], target_path)
-            (staged / "manifest.json").write_text(canonical(info["manifest"]) + "\n", encoding="utf-8")
-            if validate_bundle(staged)["policy_id"] != info["policy_id"]:
-                raise ValueError("bundle changed while snapshotting")
-            staged.rename(target)
-    return spec
+    return {'name': info['name'], 'kind': 'package', 'version': info['policy_id'],
+            'bundle': str(Path(bundle).resolve()), 'device': device}
 
 
 def create_controller(*, bundle, device='cpu', player_id=0, seed=0):
@@ -216,51 +179,63 @@ def create_controller(*, bundle, device='cpu', player_id=0, seed=0):
 
 def _registered_execution(spec, entries):
     entry = next((entry for entry in (entries or {}).values()
-                  if entry['kind'] == spec['kind'] and entry['version'] == spec['version']), None)
+                  if entry['kind'] == spec['kind'] and entry['name'] == spec['name']), None)
     return {**spec, 'execution': entry.get('execution', {})} if entry else spec
 
 
 def _resolve_policy(directory, version, *, device=None, entries=None):
     if not re.fullmatch('[a-f0-9]{64}', version):
         raise ValueError('policy/ requires a full version hash from a run or commit report')
-    path = Path(directory).resolve() / 'policies' / version
-    if (path / 'manifest.json').is_file():
-        entry = next((entry for entry in (entries or {}).values()
-                      if entry['kind'] == 'package' and entry['version'] == version), None)
-        placement = device or (entry['factory_kwargs']['device'] if entry else 'cpu')
-        return _registered_execution({**resolve_bundle(directory, version, device=placement), 'name': f'package-{version[:16]}'}, entries)
-    metadata = json.loads((path / 'build.json').read_text())
-    bundle = path / 'policy.zip'
-    if metadata['version'] != version or file_digest(bundle) != metadata['bundle_sha256']:
-        raise ValueError('archived policy artifact changed')
-    return _registered_execution({'name': f'cpp-{version[:16]}', 'kind': 'cpp', 'version': version, 'bundle': str(bundle)}, entries)
+    entry = next((e for e in (entries or {}).values() if e['version'] == version), None)
+    if entry is None:
+        raise ValueError('policy version is not registered; supply its source path')
+    return select_policy(directory, '@' + entry['name'], device=device, entries=entries)
+
+
+_build_lock = threading.Lock()
+
+
+def native_source(source, parameters=None, *, filename=None):
+    from .native import source_identity
+    source = Path(source).resolve()
+    version, metadata, files = source_identity(source, parameters)
+    if filename and filename != source.name:
+        if not source.is_file() or Path(filename).name != filename:
+            raise ValueError('expected a logical source filename')
+        files[filename] = files.pop(source.name)
+        metadata['sources'][filename] = metadata['sources'].pop(source.name)
+        version = digest(metadata)
+    descriptor = {'path': str(source), 'parameters': metadata['parameters']}
+    if filename:
+        descriptor['filename'] = filename
+    return descriptor, (version, metadata, files)
+
+
+def compile_source(descriptor, expected=None):
+    from .native import build_bundle, _private_cache
+    source = descriptor['path']
+    _, snapshot = native_source(source, descriptor.get('parameters'), filename=descriptor.get('filename'))
+    version = snapshot[0]
+    if expected and version != expected:
+        raise ValueError(f'installed source changed for {source}')
+    with _build_lock:
+        target = _private_cache() / (version + '.zip')
+        if not target.is_file():
+            build_bundle(source, target, snapshot=snapshot)
+    return str(target)
 
 
 def snapshot_policy(directory, source, parameters=None):
-    """Archive a native policy using a path, independent of competition storage."""
-    from .native import build_bundle, source_identity
-    root = Path(directory).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    snapshot = source_identity(source, parameters)
-    version = snapshot[0]
-    parent = root / 'policies'
-    with process_lock(root, '.registry.lock', blocking=True):
-        parent.mkdir(exist_ok=True)
-        target = parent / version
-        if not target.exists():
-            with tempfile.TemporaryDirectory(prefix='.native-', dir=parent) as temporary:
-                staged = Path(temporary) / 'snapshot'
-                staged.mkdir()
-                metadata = build_bundle(source, staged / 'policy.zip', parameters, snapshot=snapshot)
-                write_json(staged / 'build.json', {**metadata, 'bundle_sha256': file_digest(staged / 'policy.zip')})
-                with ZipFile(staged / 'policy.zip') as archive:
-                    for name in archive.namelist():
-                        if name.startswith(('source/', 'sdk/')) or name == 'params.json':
-                            path = staged / name
-                            path.parent.mkdir(parents=True, exist_ok=True)
-                            path.write_bytes(archive.read(name))
-                staged.rename(target)
-    return _resolve_policy(root, version)
+    descriptor, (version, _, _) = native_source(source, parameters)
+    path = Path(source)
+    name = path.parent.name if path.name == 'policy.cpp' else path.stem
+    return {'name': name, 'kind': 'cpp', 'version': version,
+            'source': descriptor, 'bundle': descriptor['path']}
+
+
+def snapshot_policy_spec(entry):
+    return {'name': entry['name'], 'kind': 'cpp',
+            'source': entry['source'], 'bundle': entry['source']['path']}
 
 
 def select_policy(directory, value, parameters=None, device=None, entries=None):
@@ -270,6 +245,18 @@ def select_policy(directory, value, parameters=None, device=None, entries=None):
     value, entries = str(value), entries or {}
     if value.startswith('baseline/'):
         kind = value[len('baseline/'):]
+        if any(e['name'] == kind and e.get('category') == 'baseline'
+               and e['kind'] in ('cpp', 'package') for e in entries.values()):
+            spec = select_policy(directory, '@' + kind, parameters, device, entries)
+            return {**spec, 'name': kind, 'category': 'baseline'}
+        if kind in ('anonymous-v1', 'anonymous-v2'):
+            source = Path(__file__).resolve().parents[4] / 'baselines' / kind
+            if not source.is_dir():
+                raise ValueError(f'install {kind} from the baselines directory or register it in this league')
+            spec = select_policy(directory, source, parameters, device, entries)
+            if kind == 'anonymous-v2':
+                spec['execution'] = {'decision_budget_ms': 5000, 'decision_timeout_ms': 8000}
+            return {**spec, 'name': kind, 'category': 'baseline'}
         if kind == 'wait':
             return wait_spec()
         from generals_baselines import AI_KINDS
@@ -291,10 +278,11 @@ def select_policy(directory, value, parameters=None, device=None, entries=None):
                     'execution': entry.get('execution', {})}
         if entry['kind'] not in ('cpp', 'package'):
             raise ValueError('@name must identify a registered native or packaged policy')
+        if 'source' in entry:
+            return {**snapshot_policy_spec(entry), 'execution': entry.get('execution', {})}
         verify_artifacts(entry)
         if entry['kind'] == 'package':
-            return {'name': f'package-{entry["version"][:16]}', 'kind': 'package',
-                    'version': entry['version'], 'bundle': entry['factory_kwargs']['bundle'],
+            return {'name': entry['name'], 'kind': 'package', 'bundle': entry['factory_kwargs']['bundle'],
                     'device': device or entry['factory_kwargs']['device'], 'execution': entry.get('execution', {})}
         return {'name': f'cpp-{entry["version"][:16]}', 'kind': 'cpp',
                 'version': entry['version'], 'bundle': entry['artifact_paths']['bundle'], 'execution': entry.get('execution', {})}
@@ -302,5 +290,5 @@ def select_policy(directory, value, parameters=None, device=None, entries=None):
         if parameters is not None:
             raise ValueError('--params applies to native policies')
         spec = snapshot_bundle(directory, value, device=device or 'cpu')
-        return _registered_execution({**spec, 'name': f'package-{spec["version"][:16]}'}, entries)
+        return _registered_execution(spec, entries)
     return _registered_execution(snapshot_policy(directory, value, parameters), entries)

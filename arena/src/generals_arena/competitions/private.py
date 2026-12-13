@@ -1,10 +1,9 @@
-"""Explicit-seat private games and reusable admission trials."""
+"""Explicit-seat private games and temporary admission trials."""
 from dataclasses import replace
 import json
 from pathlib import Path
 import re
-import sqlite3
-import tempfile
+from tempfile import TemporaryDirectory
 import time
 
 from generals_arena.policies.entries import prepare_entrant
@@ -17,17 +16,7 @@ from generals_arena.competitions.jobs import run_jobs, worker_count
 from generals_arena.competitions.store import CompetitionStore
 from generals_arena.competitions.rating import POLICY
 from generals_arena.competitions.schedules import fixed_seats
-from generals_arena.util import canonical, digest, integer, process_lock, write_json
-
-
-def package_profiles(entries):
-    """Report the generic package identity without interpreting its configuration."""
-    from generals_arena.policies.artifacts import validate_bundle
-    return {entry['entrant_id']: {
-        'policy_id': entry['version'],
-        'manifest': validate_bundle(entry['factory_kwargs']['bundle'])['manifest'],
-        'device': entry['factory_kwargs']['device'], 'execution': execution_limits(entry),
-    } for entry in entries if entry['kind'] == 'package'}
+from generals_arena.util import canonical, digest, integer
 
 
 def _validate_package_size(entries, rules, size, players):
@@ -140,40 +129,23 @@ def summarize(store, candidate, job_id):
 
 def run_trial(official, specs, rules, descriptor, planner, progress=None, workers=1):
     run_id = digest(descriptor)
-    parent = official.directory/'runs'
-    directory = parent/run_id
-    with process_lock(official.directory, '.registry.lock', blocking=True):
-        parent.mkdir(exist_ok=True)
-        if not directory.exists():
-            with tempfile.TemporaryDirectory(dir=parent) as temporary:
-                scratch = Path(temporary)/'run'
-                scratch.mkdir()
-                store = CompetitionStore.create(scratch/'league', rules)
-                for spec in specs:
-                    store.register(spec)
-                _, job_id = store.add(specs[0], games=descriptor['games'])
-                store.insert_plans(planner(store, run_id), job_id)
-                write_json(scratch/'request.json', {'request': descriptor, 'job_id': job_id})
-                scratch.rename(directory)
-        request = json.loads((directory/'request.json').read_text())
-        if canonical(request['request']) != canonical(descriptor):
-            raise ValueError('stored run request changed')
-    store = CompetitionStore(directory/'league')
-    store.verify_execution()
-    with process_lock(store.directory, '.run.lock'):
-        job = next(j for j in store.jobs() if j['id'] == request['job_id'])
-        if job['status'] in ('complete', 'failed') and (directory/'report.json').exists():
-            return json.loads((directory/'report.json').read_text())
+    with TemporaryDirectory(prefix='arena-trial-') as temporary:
+        directory = Path(temporary)
+        store = CompetitionStore.create(directory/'league', rules)
+        for spec in specs:
+            store.register(spec)
+        _, job_id = store.add(specs[0], games=descriptor['games'])
+        store.insert_plans(planner(store, run_id), job_id)
         started, error = time.monotonic(), None
         try:
-            run_jobs(store, workers=workers, job_id=request['job_id'], progress=progress)
+            run_jobs(store, workers=workers, job_id=job_id, progress=progress)
         except Exception as exc:
             error = str(exc)
         entries = [prepare_entrant(spec) for spec in specs]
         players = []
         for entry in {e['entrant_id']: e for e in entries}.values():
-            result = summarize(store, entry['entrant_id'], request['job_id'])
-            players.append({**{k: entry[k] for k in ('entrant_id', 'name', 'kind', 'version')},
+            result = summarize(store, entry['entrant_id'], job_id)
+            players.append({**{k: entry[k] for k in ('entrant_id', 'name', 'kind')},
                 **{k: result[k] for k in ('by_players', 'macro_pair_score', 'timing', 'candidate_violations', 'forfeits')},
                 'seats': [i for i,e in enumerate(entries) if e['entrant_id'] == entry['entrant_id']]})
         budgets = {player['timing']['limit_ns'] for player in players}
@@ -187,50 +159,16 @@ def run_trial(official, specs, rules, descriptor, planner, progress=None, worker
             'rating_modes': store.rating_modes(), 'rating_policy': POLICY,
             'players': players, 'timing': timing, 'violations': result['violations'],
             'workers': workers,
-            'league_directory': str(store.directory), 'report': str(directory/'report.json'),
+            'league_directory': None, 'report': None,
             'last_run_seconds': time.monotonic()-started}
-        if profiles := package_profiles(entries):
-            report['policy_packages'] = profiles
         if error:
             report['execution_error'] = error
         report = json.loads(canonical(report))
-        write_json(directory/'report.json', report)
     return report
 
 
-def _export_target(official, output, run_id):
-    if output is None:
-        return None
-    output = Path(output).resolve()
-    if output.is_relative_to(official.directory) or official.directory.is_relative_to(output):
-        raise ValueError('output must be outside the managed league directory')
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
-        marker = output/'arena-export.json'
-        if not marker.is_file() or json.loads(marker.read_text()).get('run_id') != run_id:
-            raise ValueError('output is not empty or belongs to a different run')
-    return output
-
-
-def _export(report, output):
-    if output is None:
-        return
-    output.mkdir(parents=True, exist_ok=True)
-    with process_lock(output, '.export.lock'):
-        marker = output/'arena-export.json'
-        existing = [p for p in output.iterdir() if p.name != '.export.lock']
-        if existing and (not marker.is_file() or json.loads(marker.read_text()).get('run_id') != report['run_id']):
-            raise ValueError('output belongs to a different run')
-        write_json(marker, {'run_id': report['run_id'], 'managed_report': report['report']})
-        # Both completed and failed partial recordings travel with the SQLite backup.
-        with sqlite3.connect(Path(report['league_directory'])/'league.sqlite3') as source:
-            with sqlite3.connect(output/'league.sqlite3.tmp') as target:
-                source.backup(target)
-        (output/'league.sqlite3.tmp').replace(output/'league.sqlite3')
-        write_json(output/'report.json', report)
-
-
 def run(players, *, league=DEFAULT_LEAGUE, size='auto', games=1, seed=42,
-        output=None, parameters=None, max_ticks=None, progress=None, workers="auto", device=None, execution=None):
+        parameters=None, max_ticks=None, progress=None, workers="auto", device=None, execution=None):
     workers = worker_count(workers)
     integer('games', games, 1)
     integer('seed', seed)
@@ -242,6 +180,14 @@ def run(players, *, league=DEFAULT_LEAGUE, size='auto', games=1, seed=42,
     rules = replace(official.config, player_counts=(len(players),),
                     max_ticks=official.config.max_ticks if max_ticks is None else integer('max_ticks', max_ticks, 1))
     specs = [select_policy(official.directory, value, parameters, device=device, entries=official.entrants()) for value in players]
+    labels = {}
+    for spec in specs:
+        label = spec['name']
+        deployment = (str(spec.get('bundle', '')), str(spec.get('device', '')))
+        matches = labels.setdefault(label, {})
+        if deployment not in matches:
+            matches[deployment] = label if not matches else f'{label} ({len(matches) + 1})'
+        spec['name'] = matches[deployment]
     for selector, spec in zip(players, specs):
         if execution and selector in execution:
             spec['execution'] = {**spec.get('execution', {}), **execution[selector]}
@@ -253,11 +199,8 @@ def run(players, *, league=DEFAULT_LEAGUE, size='auto', games=1, seed=42,
                   'decision_limits': [e['execution'] for e in entries],
                   'games': games, 'seed': seed, 'size': dimensions, 'rules': rules.manifest(),
                   'rating_policy': POLICY, 'execution_policy': EXECUTION_POLICY}
-    target = _export_target(official, output, digest(descriptor))
     def planner(store, identity):
         for plan in fixed_seats(store.config, descriptor['players'], games, seed, identity, dimensions):
             plan['decision_limits'] = [descriptor['decision_limits'][i] for i in plan['instance_ids']]
             yield plan
-    report = run_trial(official, specs, rules, descriptor, planner, progress, workers)
-    _export(report, target)
-    return report
+    return run_trial(official, specs, rules, descriptor, planner, progress, workers)

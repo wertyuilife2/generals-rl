@@ -141,7 +141,7 @@ def test_native_rejects_late_crashed_and_malformed_results(setup, tmp_path, body
     assert report['timing']['timeouts' if kind == 'timeout' else 'errors'] == 1
 
 
-def test_single_cpp_with_local_headers_and_snapshot_independence(setup, tmp_path):
+def test_single_cpp_loads_current_local_headers(setup, tmp_path):
     directory, official = setup
     code = source(tmp_path/'source', 'return decision();')
     path = code/'agent.cpp'
@@ -153,30 +153,26 @@ def test_single_cpp_with_local_headers_and_snapshot_independence(setup, tmp_path
     (code/'unrelated.cpp').write_text('this must not be compiled')
     original = snapshot_policy(official.directory, path, {'aggression': .7})
     assert snapshot_policy(official.directory, path, {'aggression': .7}) == original
-    selector = 'policy/'+original['version']
-    report = run([selector,'baseline/random'], league=directory)
+    official.register(original)
+    report = run(['@agent','baseline/random'], league=directory)
     assert report['ok']
+    assert not (directory/'policies').exists()
     (code/'nested/constant.h').write_text('constexpr int WAIT_VALUE = -1;')
-    assert snapshot_policy(official.directory, path, {'aggression': .7})['version'] != original['version']
-    assert run([selector,'baseline/random'], league=directory,seed=13)['ok']
-    with Path(original['bundle']).open('ab') as stream:
-        stream.write(b'tampered')
-    with pytest.raises(ValueError,match='changed'):
-        run([selector,'baseline/random'], league=directory)
+    assert not run(['@agent','baseline/random'], league=directory, seed=13)['ok']
 
 
-def test_private_trials_seats_seeds_sizes_exports_and_no_official_changes(setup, tmp_path):
+def test_private_trials_rotate_seats_and_leave_official_data_alone(inspect_trial, setup, tmp_path):
     directory, official = setup
     first, second = source(tmp_path/'first'), source(tmp_path/'second')
     (second/'policy.cpp').write_text((second/'policy.cpp').read_text()+'\n// another version\n')
     before = official.leaderboard()
-    left = run([first,'baseline/random',first],league=directory,games=6,seed=7,size='15:18',output=tmp_path/'export')
+    left = run([first,'baseline/random',first],league=directory,games=6,seed=7,size='15:18')
     right = run([second,'baseline/random',second],league=directory,games=6,seed=7,size='15:18')
     assert left['ok'] and right['ok'] and len(left['players']) == 2
     assert official.leaderboard() == before
     assert left['timing']['calls'] > 0 and left['timing']['max_ns'] <= DECISION_NS
     def plans(report):
-        store = CompetitionStore(report['league_directory'])
+        store = inspect_trial(report)
         with store.connect() as db:
             return [json.loads(row[0]) for row in db.execute('SELECT plan FROM games ORDER BY rowid')]
     for a,b in zip(plans(left),plans(right)):
@@ -185,15 +181,10 @@ def test_private_trials_seats_seeds_sizes_exports_and_no_official_changes(setup,
         assert 15 <= a['map']['width'] <= 18 and 15 <= a['map']['height'] <= 18
     assert plans(left)[0]['instance_ids'] == [0,1,2]
     assert plans(left)[1]['instance_ids'] == [1,2,0]
-    repeated = run([first,'baseline/random',first],league=directory,games=6,seed=7,size='15:18',output=tmp_path/'export')
+    repeated = run([first,'baseline/random',first],league=directory,games=6,seed=7,size='15:18')
     assert repeated['completed_games'] == 6 and repeated['run_id'] == left['run_id']
-    exported = CompetitionStore(tmp_path/'export')
-    result,blob = exported.replay(plans(left)[0]['game_id'])
-    assert len(replay_frames(blob,result)) == result['ticks']+1
-    with pytest.raises(ValueError, match='different run'):
-        run([second,'baseline/random'],league=directory,output=tmp_path/'export')
-    with pytest.raises(ValueError, match='outside'):
-        run([first,'baseline/random'],league=directory,output=directory)
+    assert left['report'] is left['league_directory'] is None
+    assert not (directory/'runs').exists()
     fixed = run(['baseline/aggressive','baseline/random'],league=directory,size='20x25')
     assert plans(fixed)[0]['map']['width'] == 20 and plans(fixed)[0]['map']['height'] == 25
     assert not (directory/'commits').exists()
@@ -214,14 +205,14 @@ def test_invalid_run_inputs_fail_before_recording(setup,players,size):
     'std::this_thread::sleep_for(std::chrono::milliseconds(100)); return 0;',
     'for(;;) { asm volatile("" ::: "memory"); }',
 ])
-def test_timeout_surrenders_scores_and_can_be_committed(setup, tmp_path, monkeypatch, body):
+def test_timeout_surrenders_scores_and_can_be_committed(inspect_trial, setup, tmp_path, monkeypatch, body):
     directory, official = setup
     slow = source(tmp_path/'slow', body)
     report = run([slow,'baseline/random'],league=directory,games=4,workers=2)
     assert report['ok'] and report['timing']['timeouts'] == 4
     assert report['job']['status'] == 'complete' and report['completed_games'] == 4
     assert report['violations'] == []
-    store = CompetitionStore(report['league_directory'])
+    store = inspect_trial(report)
     entrant = next(p for p in report['players'] if p['kind']=='cpp')
     for row in store.matches()['matches']:
         assert row['status'] == 'complete' and row['reason'] == 'surrender'
@@ -247,16 +238,16 @@ def test_timeout_surrenders_scores_and_can_be_committed(setup, tmp_path, monkeyp
     assert completed_games(official) == 4
 
 
-def test_violation_as_an_opponent_also_prevents_commit(setup,tmp_path):
+def test_failed_private_opponent_is_checked_again_during_preflight(setup,tmp_path):
     directory, _ = setup
     fast, bad = source(tmp_path/'fast'), source(tmp_path/'bad','return -1;')
     report = run([fast,bad],league=directory,games=2)
     assert not report['ok'] and report['players'][0]['candidate_violations'] == 0
-    with pytest.raises(ValueError,match='violation'):
-        submissions.commit(bad,league=directory)
+    formal = submissions.commit(bad, league=directory)
+    assert not formal['ok'] and formal['phase'] == 'preflight'
 
 
-def test_broken_destructor_is_attributed_before_the_next_match(setup,tmp_path):
+def test_broken_destructor_is_attributed_before_the_next_match(inspect_trial, setup,tmp_path):
     directory, _ = setup
     code = source(tmp_path/'destructor')
     path = code/'policy.cpp'
@@ -266,17 +257,17 @@ def test_broken_destructor_is_attributed_before_the_next_match(setup,tmp_path):
     assert not report['ok'] and report['completed_games'] == 0
     assert 'destruction' in report['violations'][0]['policy_error']
     assert report['violations'][0]['ticks'] == 4
-    store = CompetitionStore(report['league_directory'])
+    store = inspect_trial(report)
     result,blob = store.replay(report['violations'][0]['game_id'])
     assert len(replay_frames(blob,result)) == 5
 
 
-def test_signal_timeout_recovers_committed_moves_from_shared_journal(setup,tmp_path):
+def test_signal_timeout_recovers_committed_moves_from_shared_journal(inspect_trial, setup,tmp_path):
     directory, _ = setup
     code = source(tmp_path/'late','if(o->tick==2) std::this_thread::sleep_for(std::chrono::milliseconds(100)); return 0;')
     report = run([code,'baseline/random'],league=directory)
     assert report['ok'] and report['timing']['timeouts'] == 1
-    store = CompetitionStore(report['league_directory'])
+    store = inspect_trial(report)
     match = store.matches()['matches'][0]
     result, blob = store.replay(match['game_id'])
     assert result['ticks'] == 2 and result['forfeits'][0]['phase'] == 'decision'
@@ -286,7 +277,7 @@ def test_signal_timeout_recovers_committed_moves_from_shared_journal(setup,tmp_p
     assert sum(frames[-1]['alive']) == 1
 
 
-def test_multiplayer_timeout_restores_memory_and_preserves_surrender_grace(setup, tmp_path):
+def test_multiplayer_timeout_restores_memory_and_preserves_surrender_grace(inspect_trial, setup, tmp_path):
     import gzip
     from generals_arena.matches.replay import verified_replay
     directory, _ = setup
@@ -301,7 +292,7 @@ return 0;''')
     path.write_text(path.read_text().replace('int pid;', 'int pid; int calls=0;'))
     report = run([slow, survivor, survivor, 'baseline/random'], league=directory)
     assert report['ok'], report
-    store = CompetitionStore(report['league_directory'])
+    store = inspect_trial(report)
     match = store.matches()['matches'][0]
     result, blob = store.replay(match['game_id'])
     assert result['ticks'] == 4 and result['elimination_ticks'][0] == 2
@@ -321,18 +312,18 @@ return 0;''')
         assert (np.array(frame['army'])[mask] >= np.array(frames[2]['army'])[mask]).all()
 
 
-def test_native_parallel_and_serial_match_results_agree(setup, tmp_path):
+def test_native_parallel_and_serial_match_results_agree(inspect_trial, setup, tmp_path):
     import shutil
     directory, _ = setup
     cpp = source(tmp_path/'counter')
     spec = snapshot_policy(directory, cpp)
     copy = tmp_path/'parallel'
     shutil.copytree(directory, copy)
-    selector = 'policy/'+spec['version']
+    selector = str(cpp)
     left = run([selector,'baseline/aggressive'],league=directory,games=6,workers=1)
     right = run([selector,'baseline/aggressive'],league=copy,games=6,workers=2)
     assert left['ok'] and right['ok'] and right['workers'] == 2
-    first, second = CompetitionStore(left['league_directory']), CompetitionStore(right['league_directory'])
+    first, second = inspect_trial(left), inspect_trial(right)
     assert first.leaderboard()["completed_games"] == second.leaderboard()["completed_games"] == 6
     for match in first.matches()['matches']:
         a, blob_a = first.replay(match['game_id'])
@@ -381,14 +372,14 @@ def test_coordinator_failure_before_policy_execution_can_resume(setup, tmp_path)
     assert next(row for row in store.jobs() if row['id'] == job)['status'] == 'queued'
 
 
-def test_duplicate_policy_timeouts_forfeit_each_seat_once_and_keep_playing(setup, tmp_path):
+def test_duplicate_policy_timeouts_forfeit_each_seat_once_and_keep_playing(inspect_trial, setup, tmp_path):
     directory, _ = setup
     slow = source(tmp_path/'two_slow',
         'if(o->tick==2) for(;;) { asm volatile("" ::: "memory"); } return 0;')
     fast = source(tmp_path/'two_fast')
     report = run([slow,slow,fast,fast],league=directory,games=2,workers=2)
     assert report['ok'] and report['timing']['timeouts'] == 4
-    store = CompetitionStore(report['league_directory'])
+    store = inspect_trial(report)
     for match in store.matches()['matches']:
         result, blob = store.replay(match['game_id'])
         assert result['ticks'] == 4 and sum(result['final_alive']) == 2
@@ -450,7 +441,7 @@ def test_human_cpp_match_uses_same_native_deadline_and_replay(setup,tmp_path,mon
         live.close()
 
 
-def test_commit_alias_idempotency_versions_and_owned_artifacts(setup,tmp_path,monkeypatch):
+def test_commit_alias_resumes_and_rebuilds_ratings_from_database(setup,tmp_path,monkeypatch):
     directory, official = setup
     code = source(tmp_path/'source')
     monkeypatch.setattr(submissions,'PUBLICATION_GAMES',3)
@@ -464,39 +455,34 @@ def test_commit_alias_idempotency_versions_and_owned_artifacts(setup,tmp_path,mo
         assert sum(item['games'] for item in report['ratings'].values()) == 3
         assert not {'rating', 'rank', 'leaderboard'} & report.keys()
         reports.append(report)
+    for match in official.matches(limit=12)['matches']:
+        assert 'rating_scale' in match
+        assert set(match['rating_changes']) == set(match['entrant_ids'])
     assert completed_games(official) == 12
-    assert submissions.commit(code,league=directory,parameters={'version':0}) == reports[0]
-    with pytest.raises(ValueError,match='already uses alias'):
-        submissions.commit(code,league=directory,name='renamed',parameters={'version':0})
-    with pytest.raises(ValueError,match='different version'):
-        submissions.commit(code,league=directory,name=reports[0]['name'],parameters={'version':8})
+    for report in reports:
+        saved = submissions.commit('@'+report['name'], league=directory)
+        assert saved['ratings'] == report['ratings']
+        assert saved['completed_games'] == 3
     assert completed_games(official) == 12
     assert len(submissions.status(directory)['commits']) == 4
-    assert run(['@'+reports[0]['name'],'baseline/random'],league=directory)['ok']
+    # A cached pre-upgrade publication must use the official joint ranking
+    # on read, without rerunning the job or replacing the archived score.
+    first = reports[0]
+    record, legacy = submissions._publications(official)[first['name']]
+    legacy.pop('ranking_policy')
+    legacy['ratings'] = {'1v1': {'rating_model': 'egf-gor'}}
+    submissions._save(official, record, legacy)
+    upgraded = submissions.commit('@'+first['name'], league=directory)
+    assert upgraded['rating_recomputed']
+    assert upgraded['ratings'] == submissions.publication_ratings(official.leaderboards(), first['entrant_id'])
+    assert submissions._publications(official)[first['name']][1] == legacy
+    assert run(['@'+reports[0]['name'],'baseline/random'], league=directory)['ok']
     assert completed_games(official) == 12
-    from generals_arena.util import process_lock
-    from types import SimpleNamespace
-    target = directory/'commits'/reports[0]['version']
-    with process_lock(target, '.commit.lock'):
-        with pytest.raises(RuntimeError, match='another process'):
-            submissions.commit(code,league=directory,parameters={'version':0})
-    import shutil
-    shutil.rmtree(code)
-    from generals_arena.policies.entries import load_controller
-    entries = [e for e in official.entrants().values() if e['kind']=='cpp']
-    assert all(Path(e['artifact_paths']['bundle']).is_relative_to(directory) for e in entries)
-    for entry in entries:
-        controller = load_controller(entry, SimpleNamespace(map=MapConfig(15,15,2),visibility='local'))
-        try:
-            controller.reset(0,42)
-            assert controller.act(observe(generate_map(MapConfig(15,15,2),1),0)) == Action.wait()
-        finally:
-            controller.close()
+    assert {p.name for p in directory.iterdir()} <= {'league.sqlite3', 'league.sqlite3-wal', 'league.sqlite3-shm'}
     official.rebuild()
     submissions.refresh_publications(official)
     for original in reports:
-        refreshed = json.loads(Path(original['report']).read_text())
-        assert refreshed['rating_recomputed'] is True
+        refreshed = submissions.commit('@'+original['name'], league=directory)
         assert refreshed['ratings'] == submissions.publication_ratings(official.leaderboards(), original['entrant_id'])
 
 
@@ -531,7 +517,7 @@ def test_real_cli_compiles_run_and_commits_full_default_budget(setup,tmp_path):
     path = source(tmp_path/'source')/'policy.cpp'
     base = [sys.executable,'-m','generals_arena']
     private = subprocess.run([*base,'run','--league',str(directory),'--player','baseline/random',
-        '--player',str(path),'--size','15x17','--games','2','--output',str(tmp_path/'export')],capture_output=True,text=True)
+        '--player',str(path),'--size','15x17','--games','2'],capture_output=True,text=True)
     assert private.returncode==0,private.stderr
     assert json.loads(private.stdout)['completed_games']==2
     submitted = subprocess.run([*base,'commit',str(path),'--league',str(directory),
@@ -543,11 +529,13 @@ def test_real_cli_compiles_run_and_commits_full_default_budget(setup,tmp_path):
     assert completed_games(official)==1000
     assert set(report['ratings']) == set(report['leaderboards']) == {'1v1', 'ffa'}
     assert sum(item['games'] for item in report['ratings'].values()) == 1000
-    assert report['ratings']['1v1']['rating_model'] == 'egf-gor'
-    assert report['ratings']['ffa']['rating_model'] == 'codeforces'
-    assert json.loads(Path(report['report']).read_text())==report
-    again = subprocess.run([*base,'commit',str(path),'--league',str(directory)],capture_output=True,text=True)
-    assert again.returncode==0 and json.loads(again.stdout)==report
+    assert report['ratings']['1v1']['rating_model'] == 'bradley-terry'
+    assert report['ratings']['ffa']['rating_model'] == 'plackett-luce'
+    assert report['ratings']['1v1']['online_rating_model'] == 'egf-gor'
+    assert report['ratings']['ffa']['online_rating_model'] == 'codeforces'
+    assert report['report'] is None
+    again = subprocess.run([*base,'commit','@testmodel-comet-v1','--league',str(directory)],capture_output=True,text=True)
+    assert again.returncode==0 and json.loads(again.stdout)['ratings']==report['ratings']
 
 
 @pytest.mark.parametrize("split_jobs", [False, True])

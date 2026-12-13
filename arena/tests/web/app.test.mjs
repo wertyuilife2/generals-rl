@@ -28,6 +28,7 @@ test('application boots, switches rating pools and refreshes without scope error
   const ids = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   const buttons = ['1v1', 'ffa'].map(mode => Object.assign(new Element(), {dataset:{rankingMode:mode}}));
   const intervals = new Map(), requests = [];
+  let delayFFA = false, finishFFA;
   const metadata = {league_id:'test', anchor:'wait', config:{player_counts:[2,3], tick_seconds:.5},
     map_ranges:{2:[18,23],3:[19,25]}, jobs:[], entrants:[{entrant_id:'wait', name:'WAIT', kind:'cpp'}]};
   const globals = {
@@ -40,14 +41,22 @@ test('application boots, switches rating pools and refreshes without scope error
       if (path === '/api/meta') return {ok:true, json:async () => metadata};
       assert.match(path, /^\/api\/leaderboard\?mode=(1v1|ffa)$/);
       const duel = path.endsWith('1v1');
+      if (!duel && delayFFA) await new Promise(resolve => {finishFFA = resolve;});
       return {ok:true, json:async () => ({anchor:duel?'wait':null, completed_games:duel?12:8,
+        rating_model:duel?'bradley-terry':'plackett-luce',maps:duel?6:8,resamples:500,
         win_matrix:{entrant_ids:['wait'],cells:[[null]]},
         title_bands:duel?[{key:'newbie',label:'Newbie',color:'#aaa',minimum:null,maximum:1200}]:[],
-        ranking:[{entrant_id:'wait', name:'WAIT', kind:'cpp', anchor:duel, elo:duel?0:1000,
-          provisional:!duel, games:duel?12:0,
+        ranking:[{entrant_id:'wait', name:'WAIT', kind:'cpp', anchor:duel, rank:1, elo:duel?0:1000,
+          elo_ci:duel?{lower:0,upper:0,half_width:0}:{lower:975,upper:1033,half_width:29},ci_blocks:duel?6:8,
+          provisional:false, games:duel?12:8,
           rating_title:duel?{key:'newbie',label:'Newbie',color:'#aaa',minimum:null,maximum:1200}:null,
           duel_games:12,duel_wins:3,duel_win_rate:.25,draw_rate:.5,mean_win_ticks:120,mean_decision_ms:.12,timed_games:12,
-          win_rate:.3,survival_index:.6,kill_index:.2}]})};
+          win_rate:.3,survival_index:.6,kill_index:.2}, ...(duel?[]:[
+          {entrant_id:'same',name:'same',kind:'cpp',rank:1,elo:1000,rating_interval:[980,1022],
+            gap_to_first_interval:[-11.4,45.9],games:8,maps:8},
+          {entrant_id:'bot',name:'bot',kind:'cpp',rank:3,elo:900,provisional:true,one_sided:true,games:8,maps:8},
+          {entrant_id:'isolated',name:'isolated',kind:'human',rank:null,elo:null,games:0,unranked_reason:'disconnected'},
+        ])]})};
     },
   };
   const saved = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis,key)]));
@@ -62,26 +71,40 @@ test('application boots, switches rating pools and refreshes without scope error
   assert.equal(ids.get('ranking').children.length, 1);
   assert.equal(ids.get('win-matrix').children.length, 1);
   assert.equal(ids.get('rating-reference').textContent, 'WAIT = 0');
-  assert.match(ids.get('pool-caption').textContent, /1v1.*12 局.*GoR/);
+  assert.match(ids.get('pool-caption').textContent, /1v1.*12 局.*Bradley–Terry/);
+  assert.equal(ids.get('ranking-head').children[1].textContent,'Elo Rating');
   assert.deepEqual(ids.get('ranking-head').children.slice(3).map(c=>c.textContent),['胜率','和棋率','获胜步数','决策耗时']);
   assert.deepEqual(ids.get('ranking').children[0].children.slice(3).map(c=>c.textContent),['25.0%','50.0%','120 步','120.0 μs']);
   assert.deepEqual(ids.get('ranking').children[0].children[0].children[0].children[1].children[0].children.map(c=>c.textContent),['WAIT','Newbie']);
   buttons[1].listeners.click(); await settle();
   assert.equal(ids.get('rating-reference').textContent, '均值 1000');
-  assert.match(ids.get('pool-caption').textContent, /FFA.*8 局.*Codeforces/);
+  assert.match(ids.get('pool-caption').textContent, /FFA.*8 局.*Plackett–Luce/);
   assert.match(ids.get('matrix-caption').textContent, /最终名次/);
   assert.deepEqual(ids.get('ranking-head').children.slice(3).map(c=>c.textContent),['胜率','存活指数','击杀指数']);
   const unchangedRow=ids.get('ranking').children[0];
+  assert.deepEqual(ids.get('ranking').children.map(row=>row.children[0].children[0].children[0].textContent),['01','01','03','']);
+  assert.deepEqual(unchangedRow.children[1].children.map(c=>c.textContent),['1000.0','±29.0']);
+  assert.equal(unchangedRow.children[0].children[0].children[1].children.length, 1);
+  assert.deepEqual(ids.get('ranking').children[3].children[1].children.map(c=>c.textContent),['—','± —']);
   intervals.get(5000)(); await settle();
   assert.equal(ids.get('ranking').children[0],unchangedRow);
   assert.equal(ids.get('connection').textContent, '联赛在线', ids.get('notice').textContent);
   assert.equal(ids.get('rating-reference').textContent, '均值 1000');
-  assert.match(ids.get('pool-caption').textContent, /FFA.*8 局.*Codeforces/);
+  assert.match(ids.get('pool-caption').textContent, /FFA.*8 局.*Plackett–Luce/);
   buttons[0].listeners.click(); await settle();
   assert.equal(ids.get('rating-reference').textContent, 'WAIT = 0');
   assert.equal(ids.get('notice').textContent, '');
   assert.deepEqual(requests, ['/api/meta','/api/leaderboard?mode=1v1','/api/leaderboard?mode=ffa',
     '/api/meta','/api/leaderboard?mode=ffa','/api/leaderboard?mode=1v1']);
+  delayFFA = true;
+  buttons[1].listeners.click(); await settle();
+  intervals.get(5000)(); await settle();
+  assert.deepEqual(requests.slice(-2),['/api/leaderboard?mode=ffa','/api/meta']);
+  assert.equal(ids.get('ranking-scroll').attributes['aria-busy'],'true');
+  buttons[0].listeners.click(); await settle();
+  finishFFA(); await settle();
+  assert.match(ids.get('pool-caption').textContent,/Bradley–Terry/);
+  assert.equal(ids.get('ranking-scroll').attributes['aria-busy'],'false');
 });
 
 test('a fresh browser lists league accounts, switches them, creates an account and submits selected opponents', async t=>{

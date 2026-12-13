@@ -78,7 +78,6 @@ def main():
     parser.add_argument('--repeat', type=int, default=5)
     parser.add_argument('--replays', action='store_true')
     parser.add_argument('--cpp-bundle', type=Path, help='add a mixed workload using this compiled policy bundle')
-    parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     if min(*args.batches, args.ticks, args.repeat) < 1:
         parser.error('batch sizes, ticks and repeat must be positive')
@@ -96,8 +95,6 @@ def main():
             report['cases'].append(row)
             print(f'{lineup}, B={count}: {row["python"]["median_seconds"]*1000:.2f} -> '
                   f'{row["native"]["median_seconds"]*1000:.2f} ms ({row["speedup"]:.2f}x)', flush=True)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2)+'\n')
 
 
 if __name__ == '__main__':

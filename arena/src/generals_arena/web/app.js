@@ -13,7 +13,7 @@ let historyMode = 'all', historyRoster = '';
 const historyConditions = new Map();
 let historyRequest = 0;
 let historySignature = '';
-let rankingMode = '1v1', rankingRequest = 0;
+let rankingMode = '1v1', rankingRequest = null;
 let matrixSignature = '';
 let rankingSignature = '';
 let queueSignature = '';
@@ -124,15 +124,29 @@ function renderMeta(value) {
   }
   renderPlayer();
 }
-async function loadRank() {
-  const request = ++rankingRequest, mode = rankingMode;
-  const data = await api(`/api/leaderboard?mode=${mode}`);
-  if (request !== rankingRequest) return;
+function loadRank() {
+  const mode = rankingMode;
+  // A full fit can outlast the refresh interval. Reuse an in-flight request
+  // for this pool, and never paint an older response after switching pools.
+  if (rankingRequest?.mode === mode) return rankingRequest.promise;
+  const request = {mode};
+  rankingRequest = request;
+  $('ranking-scroll').setAttribute('aria-busy', 'true');
+  request.promise = api(`/api/leaderboard?mode=${mode}`).then(data => {
+    if (rankingRequest === request) renderRank(mode, data);
+  }).finally(() => {
+    if (rankingRequest === request) {
+      rankingRequest = null;
+      $('ranking-scroll').setAttribute('aria-busy', 'false');
+    }
+  });
+  return request.promise;
+}
+function renderRank(mode, data) {
   const nextSignature = JSON.stringify([mode, data, player?.entrant_id]);
   if (nextSignature === rankingSignature) return;
-  rankingSignature = nextSignature;
   $('rating-reference').textContent = mode === 'ffa' ? '均值 1000' : `${names.get(data.anchor) || 'WAIT'} = 0`;
-  $('pool-caption').textContent = `${mode === '1v1' ? '1v1 · 双人对局' : 'FFA · 3–8 人对局'} · ${number(data.completed_games)} 局 · ${mode === 'ffa' ? 'Codeforces · 均值 1000' : 'GoR'}`;
+  $('pool-caption').textContent = `${mode === '1v1' ? '1v1 · 双人对局' : 'FFA · 3–8 人对局'} · ${number(data.completed_games)} 局 · ${mode === 'ffa' ? 'Plackett–Luce · 均值 1000' : 'Bradley–Terry'}`;
   const metrics = mode === '1v1' ? [
     ['duel_win_rate','胜率','获胜局数 ÷ 与其他策略的 1v1 对局数；平局计入分母，自我对战不计入'],
     ['draw_rate','和棋率','未分胜负局数 ÷ 与其他策略的 1v1 对局数'],
@@ -150,7 +164,7 @@ async function loadRank() {
   $('ranking').replaceChildren();
   $('rank-tier-labels').replaceChildren();
   tierBoundaries = [];
-  let previousTier = null, previousTierRow = null, rankedPosition = 0;
+  let previousTier = null, previousTierRow = null;
   data.ranking.forEach(row => {
     const tr = el('tr'), name = el('td'), wrap = el('div', 'rank-player'), detail = el('div'), heading = el('div', 'rank-player-heading');
     heading.append(playerName(row.entrant_id, row.name, 'player-name'));
@@ -161,7 +175,8 @@ async function loadRank() {
     } else if (mode === '1v1' && tier) {
       const badge = titleBadge(tier);
       badge.title = tier.key === 'unranked' ? '人类玩家不参与评级分段'
-        : tier.key === 'unrated' ? `还需 ${tier.remaining_games} 场有效对局完成定级`
+        : tier.key === 'unrated' && row.one_sided ? '定级中'
+        : tier.key === 'unrated' ? `还需 ${tier.remaining_maps} 张独立地图完成定级`
         : tier.maximum === null ? '已达到最高等级'
           : `距离下一等级还差 ${(tier.maximum-row.elo).toFixed(1)} 分`;
       heading.append(badge);
@@ -182,18 +197,18 @@ async function loadRank() {
         previousTierRow = tr;
       }
     } else if (mode === '1v1') {
-      detail.append(el('div', 'player-sub', [row.kind === 'human' ? '人类玩家' : row.kind === 'baseline' || row.anchor ? 'Baseline' : 'Algorithm', row.disqualified ? '策略违规 · 已停用' : row.anchor ? '零分基准' : row.provisional ? '定级中' : '已定级'].join(' · ')));
+      detail.append(el('div', 'player-sub', [row.kind === 'human' ? '人类玩家' : row.category === 'baseline' || row.anchor ? 'Baseline' : 'Algorithm', row.disqualified ? '策略违规 · 已停用' : row.anchor ? '零分基准' : row.provisional ? '定级中' : '已定级'].join(' · ')));
     }
-    const place = unrankedHuman ? null : ++rankedPosition;
+    const place = row.rank;
     wrap.append(el('span', `rank-no${place && place <= 3 ? ' top' : ''}`, place === null ? '' : String(place).padStart(2, '0')), detail); name.append(wrap);
     const change = Number.isFinite(row.elo_delta) ? Math.round(row.elo_delta * 10) / 10 : null;
     const delta = el('td', `elo-delta${change > 0 ? ' positive' : change < 0 ? ' negative' : ''}`,
       change === null ? '—' : `${change > 0 ? '+' : ''}${change.toFixed(1)}`);
     delta.title = row.previous_version ? `相对 ${row.previous_version} 的当前 Elo${change === null ? '（双方均完成对局后显示）' : ''}` : '暂无可比较的上一版本';
-    const elo = el('td', 'elo'), estimate = el('span', 'elo-value', row.elo.toFixed(1));
+    const elo = el('td', 'elo'), estimate = el('span', 'elo-value', Number.isFinite(row.elo) ? row.elo.toFixed(1) : '—');
     const ci = el('span', 'elo-ci', row.elo_ci ? `±${row.elo_ci.half_width.toFixed(1)}` : '± —');
     ci.title = row.anchor ? '归一化参考：自身与自身的分差恒为 0；WAIT 的原始评分正常结算' : row.elo_ci
-      ? `95% 估计区间 [${row.elo_ci.lower.toFixed(1)}, ${row.elo_ci.upper.toFixed(1)}] · ${row.ci_blocks} 组独立地图；基于名次模型的近似估计`
+      ? `95% 估计区间 [${row.elo_ci.lower.toFixed(1)}, ${row.elo_ci.upper.toFixed(1)}] · ${row.ci_blocks} 组独立地图`
       : '95% 估计区间：独立地图样本不足，或对手关系尚未连通';
     ci.setAttribute('aria-label', ci.title);
     elo.append(estimate, ci);
@@ -209,12 +224,11 @@ async function loadRank() {
       return cell;
     }));
     $('ranking').append(tr);
-    if (player && row.entrant_id === player.entrant_id) $('player-rating').textContent = `${mode.toUpperCase()} · ${row.elo.toFixed(1)} Elo · ${row.games} 局`;
+    if (player && row.entrant_id === player.entrant_id) $('player-rating').textContent = `${mode.toUpperCase()} · ${estimate.textContent} Elo · ${row.games} 局`;
   });
   positionTierLabels();
-  const signature = JSON.stringify([mode,data.win_matrix,data.ranking.map(row=>[row.entrant_id,row.name,row.kind,row.registration_order])]);
+  const signature = JSON.stringify([mode,data.win_matrix,data.ranking.map(row=>[row.entrant_id,row.name,row.kind,row.category,row.registration_order])]);
   if (signature !== matrixSignature) {
-    matrixSignature = signature;
     $('matrix-caption').textContent = mode === '1v1'
       ? '行选手战胜列选手的比例 · 平局单列，悬停查看样本数'
       : '行选手最终名次领先列选手的比例 · 重复席位先取平均，平局单列';
@@ -225,7 +239,9 @@ async function loadRank() {
       filterHistory();
       $('history-filter').scrollIntoView({block:'start',behavior:'smooth'});
     });
+    matrixSignature = signature;
   }
+  rankingSignature = nextSignature;
 }
 function positionTierLabels() {
   const panel = $('ranking-panel');
