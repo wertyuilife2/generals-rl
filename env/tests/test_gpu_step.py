@@ -6,8 +6,6 @@ from test_gpu_env import _CUDA_AVAILABLE, make_state, torch
 from generals.backends.cpu import CPUEnv
 from generals.core.config import MapConfig
 from generals.core.mapgen import generate_map
-from generals.benchmarks.contracts import BenchmarkCase
-from generals.benchmarks.step import measure_step_case
 
 
 @unittest.skipUnless(_CUDA_AVAILABLE, "requires CUDA and nvcc")
@@ -129,12 +127,6 @@ class CUDAStepTests(unittest.TestCase):
         for threads in (64, 128, 256, 512):
             with self.assertRaisesRegex(ValueError, 'one environment per block'):
                 pair[1].configure_step(group_threads=threads, envs_per_block=2)
-
-    def test_prepared_trajectory_matches_cpu(self):
-        case = BenchmarkCase(MapConfig(25, 25, 4), batch_size=7, threads=2, episode_ticks=17)
-        result = measure_step_case(case, backend='gpu', steps=61, warmup=2, repeats=1)
-        self.assertTrue(result['samples'][0]['verification']['state_statistics_counters_match'])
-        self.assertTrue(result['samples'][0]['verification']['rng_unchanged'])
 
 
 if __name__ == '__main__': unittest.main()

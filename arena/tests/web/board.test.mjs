@@ -1,7 +1,7 @@
 // Pure unit tests for the server-board renderer's input coordinate boundary.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Battlefield } from '../../src/generals_arena/web/board.js';
+import { Battlefield } from '../../src/generals_arena/web/static/board.js';
 
 globalThis.window = { devicePixelRatio: 2 };
 globalThis.ResizeObserver = class { constructor(fn) {this.fn=fn;} observe() {} };

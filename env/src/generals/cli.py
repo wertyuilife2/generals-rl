@@ -1,4 +1,4 @@
-"""Headless simulation, recording verification and backend benchmarks."""
+"""Headless simulation and recording verification."""
 import argparse
 from dataclasses import asdict
 import json
@@ -12,7 +12,7 @@ from generals.runtime.runner import Runner, ControllerError
 
 
 def _parser():
-    parser = argparse.ArgumentParser(prog="generals-env", description="Generals environment: simulate, replay, benchmark")
+    parser = argparse.ArgumentParser(prog="generals-env", description="Generals environment: simulate and replay")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("simulate")
     p.add_argument("--players", type=int, default=4)
@@ -29,8 +29,6 @@ def _parser():
     p.add_argument("--record", type=Path, help="JSONL path; requires --games 1 and a new file")
     p.add_argument("--output", type=Path, help="write JSON summary to a new file")
     p.add_argument("--debug", action="store_true")
-    from generals.benchmarks.step import add_arguments
-    add_arguments(sub.add_parser("benchmark", help="compare CPU/GPU per-step environment throughput"))
     p = sub.add_parser("replay", help="verify a JSONL action recording without calling AI")
     p.add_argument("path", type=Path)
     return parser
@@ -49,9 +47,6 @@ def main(argv=None):
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "benchmark":
-            from generals.benchmarks.step import run_from_args
-            return run_from_args(args)
         if args.command == "replay":
             state = replay(args.path)
             print(json.dumps({"verified": True, "ticks": state.tick, "winner_id": state.winner_id,

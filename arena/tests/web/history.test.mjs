@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { historyQuery, placements, nextCondition, entrantColor, compareEntrants } from '../../src/generals_arena/web/history.js';
+import { historyQuery, placements, nextCondition, entrantColor, compareEntrants } from '../../src/generals_arena/web/static/history.js';
 
 test('presence events retain multiple included/excluded players and pagination', () => {
   const query = historyQuery('multiplayer', new Map([

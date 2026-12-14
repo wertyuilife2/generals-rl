@@ -24,7 +24,7 @@ class Element {
 }
 
 test('application boots, switches rating pools and refreshes without scope errors', async t => {
-  const html = await readFile(new URL('../../src/generals_arena/web/index.html', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../../src/generals_arena/web/static/index.html', import.meta.url), 'utf8');
   const ids = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   const buttons = ['1v1', 'ffa'].map(mode => Object.assign(new Element(), {dataset:{rankingMode:mode}}));
   const intervals = new Map(), requests = [];
@@ -65,7 +65,7 @@ test('application boots, switches rating pools and refreshes without scope error
   }});
   Object.assign(globalThis, globals);
   const settle = () => new Promise(resolve => setImmediate(resolve));
-  await import('../../src/generals_arena/web/app.js');
+  await import('../../src/generals_arena/web/static/app.js');
   await settle();
   assert.equal(ids.get('connection').textContent, '联赛在线', ids.get('notice').textContent);
   assert.equal(ids.get('ranking').children.length, 1);
@@ -108,7 +108,7 @@ test('application boots, switches rating pools and refreshes without scope error
 });
 
 test('a fresh browser lists league accounts, switches them, creates an account and submits selected opponents', async t=>{
-  const html=await readFile(new URL('../../src/generals_arena/web/index.html',import.meta.url),'utf8');
+  const html=await readFile(new URL('../../src/generals_arena/web/static/index.html',import.meta.url),'utf8');
   const ids=new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([,id])=>[id,new Element()]));
   const accounts={a:{entrant_id:'a',name:'Alice',kind:'human'},b:{entrant_id:'b',name:'Bob',kind:'human'},
     c:{entrant_id:'c',name:'Charlie',kind:'human'}};
@@ -145,7 +145,7 @@ test('a fresh browser lists league accounts, switches them, creates an account a
   }});
   Object.assign(globalThis,globals);
   const settle=()=>new Promise(resolve=>setImmediate(resolve)), event={preventDefault(){}};
-  await import('../../src/generals_arena/web/app.js?accounts-test');await settle();
+  await import('../../src/generals_arena/web/static/app.js?accounts-test');await settle();
   assert.equal(ids.get('player-label').textContent,'Alice');
   assert.deepEqual(ids.get('play-account').options.map(option=>option.value),['a','b']);
   ids.get('play-account').value='b';await ids.get('play-account').listeners.change();
@@ -173,7 +173,7 @@ test('a fresh browser lists league accounts, switches them, creates an account a
 });
 
 test('replay opens immediately, cancels closed loads and ignores stale responses', async t => {
-  const html = await readFile(new URL('../../src/generals_arena/web/index.html', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../../src/generals_arena/web/static/index.html', import.meta.url), 'utf8');
   const ids = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([,id]) => [id,new Element()]));
   const tab = Object.assign(new Element(), {dataset:{tab:'history'}}), pending = [];
   const metadata = {league_id:'replay-test', config:{player_counts:[2],tick_seconds:.5},
@@ -201,7 +201,7 @@ test('replay opens immediately, cancels closed loads and ignores stale responses
   }});
   Object.assign(globalThis,globals);
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
-  await import('../../src/generals_arena/web/app.js?replay-loading');await settle();
+  await import('../../src/generals_arena/web/static/app.js?replay-loading');await settle();
   tab.listeners.click();await settle();
   const row=ids.get('history').children[0], open=row.children[0].listeners.click;
   tab.listeners.click();await settle();

@@ -12,7 +12,7 @@ from generals_arena.web.server import make_server
 from generals_arena.web.live import LiveArena
 from generals_arena.competitions.jobs import run_jobs
 from generals_arena.competitions.leaderboard import WinMatrix, DuelStatistics
-from generals_arena.competitions.titles import rating_title, title_bands
+from generals_arena.competitions.rating import rating_title, title_bands
 
 def test_match_filters_combine_participants_counts_and_pagination(tmp_path):
     store = league(tmp_path, player_counts=(2,3))

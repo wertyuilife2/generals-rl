@@ -28,6 +28,7 @@ from generals import Action
 from generals_arena.util import canonical, digest, file_digest
 
 SDK = Path(__file__).with_name('sdk')
+ARENA_POLICY_HEADER = PROTOCOL_INCLUDE / 'arena_policy.h'
 DECISION_NS = 10_000_000
 PROTOCOL = 'arena-cpp-library-v2'
 
@@ -91,7 +92,7 @@ def source_identity(directory, parameters=None):
         if path.is_file() and path.suffix in ('.cpp', '.h', '.hpp'):
             name = path.relative_to(root).as_posix()
             if path.name == 'arena_policy.h':
-                if path.read_bytes() != (SDK/'arena_policy.h').read_bytes():
+                if path.read_bytes() != ARENA_POLICY_HEADER.read_bytes():
                     raise ValueError('arena_policy.h must match the Arena SDK')
                 continue
             files[name] = path.read_bytes()
@@ -124,7 +125,7 @@ def source_identity(directory, parameters=None):
     identity = {'protocol': PROTOCOL, 'platform': [platform.system(), platform.machine()],
                 'compiler': version, 'compiler_path': compiler, 'flags': flags,
                 'sources': {name: sha256(data).hexdigest() for name, data in files.items()},
-                'sdk': {name: file_digest((PROTOCOL_INCLUDE if name == "decision.h" else SDK)/name) for name in ('arena_policy.h', 'adapter.cpp', 'decision.h')},
+                'sdk': {name: file_digest((SDK if name == 'adapter.cpp' else PROTOCOL_INCLUDE)/name) for name in ('arena_policy.h', 'adapter.cpp', 'decision.h')},
                 'parameters': parameters, 'decision_limit_ns': DECISION_NS}
     # Validate parameters before creating any registered artifact.
     return digest(identity), identity, files
@@ -142,7 +143,7 @@ def build_bundle(directory, destination, parameters=None, *, snapshot=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(contents)
         for name in ('arena_policy.h', 'adapter.cpp', 'decision.h'):
-            (root/name).write_bytes(((PROTOCOL_INCLUDE if name == "decision.h" else SDK)/name).read_bytes())
+            (root/name).write_bytes(((SDK if name == 'adapter.cpp' else PROTOCOL_INCLUDE)/name).read_bytes())
         result = subprocess.run([metadata['compiler_path'], *metadata['flags'], '-I', str(root),
             '-I', str(PROTOCOL_INCLUDE), '-I', str(source), str(root/'adapter.cpp'),
             *(str(source/name) for name in files if name.endswith('.cpp')),
@@ -273,7 +274,7 @@ def _runtime_library(root):
     # This key only avoids repeated compilation; it never rejects a submission.
     adapter = SDK/'adapter.cpp'
     key = digest({name: file_digest(path) for name, path in (
-        ('adapter', adapter), ('header', SDK/'arena_policy.h'),
+        ('adapter', adapter), ('header', ARENA_POLICY_HEADER),
         ('decision', PROTOCOL_INCLUDE/'decision.h'))})
     target = root/f'runtime-{key}.so'
     with (root/'.runtime-build.lock').open('a') as lock:

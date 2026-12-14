@@ -27,7 +27,6 @@ simulate = ["generals-baselines"]
 "generals.protocol" = ["*.h"]
 "generals.backends" = ["rules.h"]
 "generals.backends.cpu" = ["step.cpp", "*.h"]
-"generals.benchmarks" = ["native.cpp"]
 "generals.backends.gpu" = ["kernel.cu", "host.cpp"]
 "generals.backends.mps" = ["kernel.metal"]
 

@@ -6,9 +6,6 @@ import numpy as np
 from generals import MapConfig, VecEnv
 from generals.core.batch import generate_states
 from generals.core.observation import legal_action_mask, observe
-from generals.benchmarks.contracts import BenchmarkCase
-from generals.benchmarks.workload import prepare_workload
-from generals.benchmarks.step import measure_step_case
 from test_gpu_env import make_state, torch
 
 MPS_AVAILABLE = torch is not None and torch.backends.mps.is_available() and hasattr(torch.mps, 'compile_shader')
@@ -38,15 +35,14 @@ class MPSEnvTests(unittest.TestCase):
         self.assert_equal(cpu, gpu)
 
     def test_prepared_trajectories_and_auto_reset(self):
+        rng = np.random.default_rng(701)
         for players in (2, 4, 8):
-            case = BenchmarkCase(MapConfig(25, 25, players), batch_size=5, threads=2, episode_ticks=53)
-            work = prepare_workload(case, 161, 0)
-            cpu = VecEnv(work.initial, width=25, height=25, auto_reset=True, episode_ticks=53)
-            gpu = VecEnv({k: torch.from_numpy(v) for k, v in work.initial.items()},
-                         width=25, height=25, device='mps', auto_reset=True, episode_ticks=53)
-            with cpu, gpu:
-                for actions in work.history:
-                    self.advance((cpu, gpu), actions)
+            states = generate_states(MapConfig(25, 25, players), 5)
+            for s in states:
+                s.army.ravel()[s.general_pos] = 60
+            pair = self.pair(states, auto_reset=True, episode_ticks=53)
+            for _ in range(161):
+                self.advance(pair, rng.integers(0, 625 * 8, size=(5, players), dtype=np.int64))
 
     def test_large_integer_growth_combat_and_malformed_actions(self):
         bad = [-1, -2, -9, -(2**63), 2**63-1, 100000]
@@ -125,23 +121,17 @@ class MPSEnvTests(unittest.TestCase):
         for _ in range(51): self.advance(pair, np.zeros((1, 2), np.int64))
 
     def test_group_reconfiguration_preserves_live_trajectory(self):
-        case = BenchmarkCase(MapConfig(25, 25, 4), batch_size=37, threads=2, episode_ticks=17)
-        work = prepare_workload(case, 61, 0)
-        with VecEnv(work.initial, width=25, height=25, auto_reset=True, episode_ticks=17) as cpu, \
-             VecEnv({k: torch.from_numpy(v) for k, v in work.initial.items()},
-                    width=25, height=25, device='mps', auto_reset=True, episode_ticks=17) as gpu:
-            for index, actions in enumerate(work.history):
-                if index % 20 == 0:
-                    gpu.unwrapped.configure_step(threads_per_group=(32, 64, 128, 256)[index // 20])
-                self.advance((cpu, gpu), actions)
-            with self.assertRaises(ValueError): gpu.unwrapped.configure_step(threads_per_group=0)
-            with self.assertRaises(ValueError): gpu.unwrapped.configure_step(threads_per_group=2**20)
+        rng = np.random.default_rng(709)
+        states = generate_states(MapConfig(25, 25, 4), 37)
+        cpu, gpu = self.pair(states, auto_reset=True, episode_ticks=17)
+        for index in range(61):
+            if index % 20 == 0:
+                gpu.unwrapped.configure_step(threads_per_group=(32, 64, 128, 256)[index // 20])
+            self.advance((cpu, gpu), rng.integers(0, 625 * 8, size=(37, 4), dtype=np.int64))
+        with self.assertRaises(ValueError): gpu.unwrapped.configure_step(threads_per_group=0)
+        with self.assertRaises(ValueError): gpu.unwrapped.configure_step(threads_per_group=2**20)
 
-    def test_prepared_step_benchmark_and_inference_output_edits(self):
-        case = BenchmarkCase(MapConfig(25, 25, 4), batch_size=5, threads=2, episode_ticks=17, device='mps')
-        result = measure_step_case(case, backend='mps', steps=61, warmup=2, repeats=1)
-        self.assertTrue(result['samples'][0]['verification']['state_statistics_counters_match'])
-        self.assertTrue(result['samples'][0]['verification']['rng_unchanged'])
+    def test_inference_output_edits_do_not_corrupt_private_totals(self):
         with torch.inference_mode():
             pair = self.pair([make_state()])
             self.advance(pair, np.zeros((1, 2), np.int64))

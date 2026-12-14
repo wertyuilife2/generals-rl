@@ -8,9 +8,6 @@ from generals.core.config import MapConfig
 from generals.core.engine import CoreEngine
 from generals.core.mapgen import generate_map
 from generals.core.state import Action, Direction, MoveMode, compute_stats
-from generals.benchmarks.contracts import BenchmarkCase
-from generals.benchmarks.step import measure_step_case
-from generals.benchmarks.measurement import timed_steps
 from test_gpu_env import make_state
 
 
@@ -79,23 +76,6 @@ class NativeStepTests(unittest.TestCase):
             env.step(actions)
             self.assertEqual(env.stats[0,0,0],1)
         finally:env.close()
-
-    def test_benchmark_times_each_step_and_completion(self):
-        calls=[]
-        class Env:
-            def step(self,a):calls.append(('step',a))
-            def synchronize(self):calls.append(('complete',))
-        with patch('generals.benchmarks.measurement.perf_counter_ns',side_effect=[1,11,20,50]):
-            times=timed_steps(Env(),[4,9])
-        self.assertEqual(times,[10,30])
-        self.assertEqual(calls,[('step',4),('complete',),('step',9),('complete',)])
-
-    def test_step_benchmark_exact_trajectory_across_repeats(self):
-        case = BenchmarkCase(MapConfig(25, 25, 4), batch_size=4, threads=2, episode_ticks=17)
-        result = measure_step_case(case, backend='cpu', steps=61, warmup=2, repeats=2)
-        self.assertEqual(result['samples'][0]['counters'], result['samples'][1]['counters'])
-        self.assertEqual(len(result['samples'][0]['step_latency_ns']), 61)
-
 
     def test_negative_actions_are_invalid_and_cannot_create_armies(self):
         values = list(range(-1,-18,-1)) + [-(2**63)]

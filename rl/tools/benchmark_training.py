@@ -8,6 +8,7 @@ the transition numerator. Profile work is a separate additional full update.
 from contextlib import nullcontext, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
+import tempfile
 import argparse
 import io
 import json
@@ -520,7 +521,6 @@ def benchmark(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True, help="new directory; existing outputs are refused")
     parser.add_argument("--iterations", "--updates", type=int, default=12)
     parser.add_argument("--warmup-iterations", "--warmup", type=int, default=3)
     envs = parser.add_mutually_exclusive_group()
@@ -543,9 +543,11 @@ def main(argv=None):
     parser.add_argument("--minimum-tps", type=float)
     parser.add_argument("--require-throughput", action="store_true")
     args = parser.parse_args(argv)
-    report = benchmark(args)
+    with tempfile.TemporaryDirectory(prefix="generals-training-benchmark-") as scratch:
+        args.output = Path(scratch) / "benchmark"
+        report = benchmark(args)
     if report is not None:
-        print(json.dumps({"output": str(args.output.resolve()), "performance": report["performance"], "gate": report["gate"]}))
+        print(json.dumps({"performance": report["performance"], "gate": report["gate"]}))
         return int(args.require_throughput and not report["gate"]["passed"])
     return 0
 

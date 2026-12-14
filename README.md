@@ -40,7 +40,7 @@ conda run -n generals-rl python -m generals simulate --players 4 --games 10 --ma
 
 ```bash
 python -m pip install -e ./env -e ./baselines -e ./arena
-generals-arena league init outputs/arena/main --config arena/configs/league.json
+generals-arena league init outputs/arena/main
 generals-arena serve outputs/arena/main --port 8086 --no-worker
 ```
 

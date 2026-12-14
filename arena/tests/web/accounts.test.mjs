@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Accounts } from '../../src/generals_arena/web/accounts.js';
+import { Accounts } from '../../src/generals_arena/web/static/accounts.js';
 
 const roster = [{entrant_id:'b',name:'Bob',kind:'human'}, {entrant_id:'a',name:'Alice',kind:'human'},
   {entrant_id:'wait',name:'WAIT',kind:'cpp'}];

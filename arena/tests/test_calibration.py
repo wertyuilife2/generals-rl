@@ -8,7 +8,7 @@ from generals import MapConfig
 from generals_arena.competitions.evaluation import (evaluate, make_calibrated_profile,
                                                    profile_id, validate_joint_coverage)
 from generals_arena.competitions.rating import probability
-from generals_arena.competitions.rating_session import score_results
+from generals_arena.competitions.rating import score_results
 from generals_arena.competitions.tournament import tournament
 from generals_arena.matches.config import MatchConfig
 from test_match_scoring import match

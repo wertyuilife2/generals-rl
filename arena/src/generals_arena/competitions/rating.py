@@ -155,3 +155,86 @@ def comparisons(result):
             score = sum((places[i] > places[j]) + .5*(places[i] == places[j])
                         for i in seats[left] for j in seats[right]) / (len(seats[left])*len(seats[right]))
             yield left, right, weight, score
+
+
+_TITLE_BANDS = (
+    (None, 'newbie', 'Newbie', '#aaaaaa'),
+    (1200, 'pupil', 'Pupil', '#82bf91'),
+    (1400, 'specialist', 'Specialist', '#67c7c7'),
+    (1600, 'expert', 'Expert', '#7ba9ed'),
+    (1900, 'candidate-master', 'Candidate Master', '#c29af0'),
+    (2100, 'master', 'Master', '#edbd70'),
+    (2300, 'international-master', 'International Master', '#e9a45b'),
+    (2400, 'grandmaster', 'Grandmaster', '#ee8585'),
+    (2600, 'international-grandmaster', 'International Grandmaster', '#ed6666'),
+    (3000, 'legendary-grandmaster', 'Legendary Grandmaster', '#ff5252'),
+)
+
+
+def title_bands():
+    return [dict(minimum=minimum, maximum=_TITLE_BANDS[i + 1][0] if i + 1 < len(_TITLE_BANDS) else None,
+                 key=key, label=label, color=color)
+            for i, (minimum, key, label, color) in enumerate(_TITLE_BANDS)]
+
+
+def rating_title(elo, rated_games):
+    if rated_games < PROVISIONAL_GAMES:
+        return dict(key='unrated', label='Unrated', color='#aaaaaa',
+                    minimum_games=PROVISIONAL_GAMES, remaining_games=PROVISIONAL_GAMES - rated_games)
+    return next(band for band in reversed(title_bands()) if band['minimum'] is None or elo >= band['minimum'])
+
+
+def score_results(entrants, results, *, mode, reference=None, fit=False, fixed_ratings=None):
+    """Rate a schedule online, or fit all duel results on a fixed reference scale."""
+    from generals_arena.matches.results import aggregate, win_matrix
+    from generals_arena.competitions.uncertainty import RatingUncertainty
+    mode = validate_mode(mode)
+    fit = fit or fixed_ratings is not None
+    if fit and mode != '1v1':
+        raise ValueError('calibrated GoR evaluation requires a 1v1 profile')
+    ids = [entry['entrant_id'] if isinstance(entry, dict) else entry for entry in entrants]
+    if len(set(ids)) != len(ids) or len(ids) < 2:
+        raise ValueError('provide at least two distinct rating participants')
+    if reference is not None and (reference not in ids or mode != '1v1'):
+        raise ValueError('a display reference must be a participating 1v1 policy')
+    ratings = dict.fromkeys(ids, initial_rating(mode))
+    counts = dict.fromkeys(ids, 0)
+    uncertainty = RatingUncertainty(mode)
+    seen = set()
+    rows = list(results)
+    for result in rows:
+        if result.get('policy_error') or result.get('reason') == 'policy_error':
+            raise ValueError('failed matches cannot become rating evidence')
+        if result['game_id'] in seen:
+            raise ValueError('duplicate game cannot become additional rating evidence')
+        if rating_mode(result) != mode or set(result['entrant_ids']) - ratings.keys():
+            raise ValueError('match does not belong to this rating pool and roster')
+        seen.add(result['game_id'])
+        result.update(rating_policy=POLICY, rating_mode=mode, ranks=ranks(result))
+        if not fit:
+            changes = score(ratings, result, counts)
+            result['rating_changes'] = changes
+            for key, change in changes.items():
+                ratings[key], counts[key] = change['after'], change['rated_games']
+        else:
+            result.pop('rating_changes', None)
+        uncertainty.add(result)
+    fit_info = {}
+    if fit:
+        from generals_arena.competitions.calibration import fit_ratings
+        ratings, intervals, fit_info = fit_ratings(ids, rows, reference, fixed_ratings)
+    offset = ratings[reference] if reference is not None else 0.
+    ranking = [{'entrant_id': key, 'raw_elo': ratings[key], 'elo': ratings[key] - offset,
+                'anchor': key == reference, **aggregate(rows, key)} for key in ids]
+    report = {'rating_policy': POLICY, 'rating_mode': mode,
+              'rating_model': 'egf-gor' if mode == '1v1' else 'codeforces',
+              'anchor': reference, 'rating_offset': offset,
+              'rating_mean': FFA_MEAN if mode == 'ffa' else None,
+              'ranking': ranking, 'games': len(rows), 'win_matrix': win_matrix(rows), **fit_info}
+    if fit:
+        for row in ranking:
+            row.update(elo_ci=intervals[row['entrant_id']], ci_blocks=uncertainty.blocks[row['entrant_id']])
+    else:
+        uncertainty.annotate(report)
+    ranking.sort(key=lambda row: (-row['elo'], row['entrant_id']))
+    return {**report, 'raw_ratings': ratings}

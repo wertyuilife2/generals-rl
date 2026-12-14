@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { renderMatrix } from '../../src/generals_arena/web/matrix.js';
-import { renderQueue } from '../../src/generals_arena/web/queue.js';
+import { renderMatrix } from '../../src/generals_arena/web/static/matrix.js';
+import { renderQueue } from '../../src/generals_arena/web/static/queue.js';
 
 class Element {
   constructor() {this.children=[];this.style={};this.attributes={};this.className='';this.listeners={};}

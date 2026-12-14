@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {MoveInput,decode} from '../../src/generals_arena/web/input.js';
+import {MoveInput,decode} from '../../src/generals_arena/web/static/input.js';
 function fixture() {
   const sent=[],grid=v=>Array.from({length:5},()=>Array(5).fill(v));
   const board={width:5,height:5,player_id:0,general_pos:12,owner:grid(-1),terrain:grid(0),alive:[true,true]};

@@ -5,12 +5,12 @@ from time import perf_counter
 
 from generals_arena.matches.config import MatchConfig
 from generals_arena.policies.entries import prepare_entrant
-from generals_arena.matches.reporting import output_path
-from generals_arena.matches.reporting import replay_writer
-from generals_arena.matches.reporting import write_report
+from generals_arena.matches.results import output_path
+from generals_arena.matches.results import replay_writer
+from generals_arena.matches.results import write_report
 from generals_arena.matches.runner import MatchRunner
 from generals_arena.competitions.schedules import round_robin
-from generals_arena.competitions.rating_session import score_results
+from generals_arena.competitions.rating import score_results
 from generals_arena.competitions.calibration import reference_identity
 from generals_arena.policies.builtin import with_wait_reference
 from generals_arena.util import digest

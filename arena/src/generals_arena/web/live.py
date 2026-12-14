@@ -2,15 +2,26 @@
 from collections import deque
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 
 from generals.core.state import Action
 from generals_arena.util import integer, process_lock
 from generals_arena.matches.game import RecordedGame, close_game, failure as execution_failure, mark_forfeits
 from generals_arena.matches.runner import build_controllers
-from generals_arena.matches.observation import board_view
 from generals_arena.policies.native import PolicyError
 from generals_arena.competitions.jobs import eligible_schedule, run_next
+
+
+def board_view(state, seat=None):
+    p = state.player_count
+    plan = dict(entrant_ids=[str(i) for i in range(p)], controller_seeds=[0] * p, map={}, map_seed=0)
+    game = RecordedGame(plan, SimpleNamespace(max_ticks=max(1, state.tick + 1)), [None] * p,
+                        initial=state, record=False)
+    try:
+        return game.view(seat)
+    finally:
+        game.close()
 
 
 class LiveArena:

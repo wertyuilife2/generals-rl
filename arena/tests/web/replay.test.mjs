@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ReplayTimeline } from '../../src/generals_arena/web/replay.js';
+import { ReplayTimeline } from '../../src/generals_arena/web/static/replay.js';
 
 function frames(count) {
   const initial={width:2,height:1,tick:0,owner:[[0,1]],army:[[1,2]],structure:[[2,2]],

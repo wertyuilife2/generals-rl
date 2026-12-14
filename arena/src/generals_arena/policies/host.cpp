@@ -6,7 +6,7 @@
 #include <numpy/arrayobject.h>
 #include <cstdint>
 #include <initializer_list>
-#include "sdk/arena_policy.h"
+#include "arena_policy.h"
 #include "bound.h"
 
 using i64 = std::int64_t;

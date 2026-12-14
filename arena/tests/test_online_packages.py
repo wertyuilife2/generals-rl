@@ -60,11 +60,23 @@ def test_online_rejects_unsupported_package_shape_and_keeps_failed_attempt(tmp_p
     assert report['games'][0]['error'] == 'ValueError'
 
 
+class _ReceiptDependentController:
+    requires_move_results = True
+    def reset(self, player_id, seed): pass
+    def act(self, observation): return Action.wait()
+    def on_result(self, result): pass
+
+
+def _create_receipt_dependent(player_id=0, seed=0):
+    return _ReceiptDependentController()
+
+
 def test_receipt_dependent_policy_is_rejected_before_connecting(tmp_path):
     def backend(**options):
         pytest.fail('incompatible policy must never enter matchmaking')
     output = tmp_path/'series'
     with pytest.raises(ValueError, match='authoritative move results'):
-        play_online({'kind': 'baseline', 'name': 'aggressive', 'policy': 'aggressive'}, {},
+        play_online({'kind': 'custom', 'name': 'receipt-only', 'version': 'test-v1',
+                     'factory': f'{__name__}:_create_receipt_dependent'}, {},
                     output=output, backend_factory=backend)
     assert not output.exists()

@@ -15,6 +15,19 @@ from generals_arena.util import file_digest
 from policy_test_utils import make_bundle
 
 
+def test_anonymous_v2_is_history_only(tmp_path):
+    legacy = {'name': 'anonymous-v2', 'category': 'baseline', 'kind': 'package',
+              'factory_kwargs': {'bundle': str(tmp_path / 'old'), 'device': 'cpu'},
+              'execution': {'decision_budget_ms': 5000, 'decision_timeout_ms': 8000}}
+    for selector in ('baseline/anonymous-v2', '@anonymous-v2'):
+        with pytest.raises(ValueError, match="historical baseline"):
+            artifacts.select_policy(tmp_path, selector, entries={'old': legacy})
+    with pytest.raises(ValueError, match="unknown baseline"):
+        artifacts.select_policy(tmp_path, 'baseline/anonymous-v2')
+    assert legacy['kind'] == 'package'
+    assert legacy['execution']['decision_budget_ms'] == 5000
+
+
 def test_package_loads_from_its_installed_path_on_each_device(tmp_path):
     source = make_bundle(tmp_path/'source')
     expected = artifacts.validate_bundle(source)

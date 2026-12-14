@@ -316,10 +316,10 @@ for action in prepared_actions:
 
 ```bash
 # CPU/GPU 同一负载对比；也可 --backend cpu 或 gpu
-OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread OMP_PLACES=threads conda run -n generals-rl python env/benchmarks/benchmark_step.py --backend both --threads 26 --sizes 25 --players 4 --batch-sizes 1000 10000 100000 --output outputs/step.json
+OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread OMP_PLACES=threads conda run -n generals-rl python -m generals.benchmarks.step --backend both --threads 26 --sizes 25 --players 4 --batch-sizes 1000 10000 100000 --output outputs/step.json
 
 # 同样的逐步基准，加一次单独的 CPU/GPU profile
-OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread OMP_PLACES=threads conda run -n generals-rl python env/benchmarks/profile_step.py --backend both --threads 26 --batch-sizes 10000 --output outputs/profile.json
+OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread OMP_PLACES=threads conda run -n generals-rl python -m generals.benchmarks.profiling --backend both --threads 26 --batch-sizes 10000 --output outputs/profile.json
 
 # 已安装包也可直接使用同一个 benchmark 实现
 conda run -n generals-rl python -m generals benchmark --backend cpu --threads 26 --output outputs/cpu-step.json

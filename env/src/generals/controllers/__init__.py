@@ -3,6 +3,7 @@
 import numpy as np
 
 from generals.protocol.controller import Controller
+from .native import ArenaPolicyController, load_arena_policy
 
 
 def create_controller(kind: str, player_id: int = 0, seed: int = 0) -> Controller:
@@ -22,4 +23,4 @@ def make_controllers(kinds: list[str] | tuple[str, ...], seed: int = 0) -> list[
             for pid, (kind, stream) in enumerate(zip(kinds, streams))]
 
 
-__all__ = ["Controller", "create_controller", "make_controllers"]
+__all__ = ["ArenaPolicyController", "Controller", "create_controller", "load_arena_policy", "make_controllers"]

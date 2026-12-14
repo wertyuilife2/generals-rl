@@ -6,7 +6,7 @@ import json
 import pytest
 
 from generals_arena.competitions.rating import POLICY
-from generals_arena.competitions.rating_session import score_results
+from generals_arena.competitions.rating import score_results
 
 
 def match(left, right, index, *, winner=None, rotation=0, rotations=1):

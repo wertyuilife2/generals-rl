@@ -48,13 +48,6 @@ with VecEnv.from_config(MapConfig(players=4), batch_size=1, device="mps") as env
 ```
 
 MPS 的回归覆盖官方回放、动作优先级与交换、50 tick 离场中立化、AFK、自动/部分重置及批量迷雾观察。
-CPU/MPS 对照 benchmark 仍使用预先生成的相同动作，逐 tick 计时 `step` 加完成同步：
-
-```bash
-PYTHONPATH=env/src python -m generals.benchmarks.step --backend both --device mps \
-  --sizes 25 --players 4 --batch-sizes 128 --steps 200 --warmup 50 --repeats 3 \
-  --output outputs/mps-step.json
-```
 
 规则、操作、依赖和开发说明统一维护在 [doc/README.md](../doc/README.md)：
 

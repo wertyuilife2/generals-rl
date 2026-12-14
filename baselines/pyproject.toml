@@ -14,4 +14,7 @@ where = ["src"]
 include = ["generals_baselines*"]
 
 [tool.setuptools.package-data]
-generals_baselines = ["policy.cpp"]
+generals_baselines = [
+    "builtin/*",
+    "anonymous/anonymous-v1/*",
+]

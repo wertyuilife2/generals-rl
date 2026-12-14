@@ -1,7 +1,7 @@
 // Native SDK adapter: same timed entry point as scalar/raw-batch execution.
 #pragma once
 #include "generals_native.h"
-#include "sdk/arena_policy.h"
+#include "arena_policy.h"
 
 struct BoundPolicy {
     const std::uintptr_t *handles;

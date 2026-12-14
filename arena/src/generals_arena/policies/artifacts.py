@@ -245,23 +245,28 @@ def select_policy(directory, value, parameters=None, device=None, entries=None):
     value, entries = str(value), entries or {}
     if value.startswith('baseline/'):
         kind = value[len('baseline/'):]
+        from generals_baselines import AI_KINDS, ANONYMOUS_KINDS, anonymous_execution, anonymous_source
         if any(e['name'] == kind and e.get('category') == 'baseline'
                and e['kind'] in ('cpp', 'package') for e in entries.values()):
-            spec = select_policy(directory, '@' + kind, parameters, device, entries)
-            return {**spec, 'name': kind, 'category': 'baseline'}
-        if kind in ('anonymous-v1', 'anonymous-v2'):
-            source = Path(__file__).resolve().parents[4] / 'baselines' / kind
-            if not source.is_dir():
-                raise ValueError(f'install {kind} from the baselines directory or register it in this league')
+            try:
+                spec = select_policy(directory, '@' + kind, parameters, device, entries)
+                target = spec['source']['path'] if 'source' in spec else spec.get('bundle')
+                if not target or Path(target).exists():
+                    return {**spec, 'name': kind, 'category': 'baseline'}
+            except ValueError:
+                if kind not in ANONYMOUS_KINDS:
+                    raise
+        if kind in ANONYMOUS_KINDS:
+            source = anonymous_source(kind)
             spec = select_policy(directory, source, parameters, device, entries)
-            if kind == 'anonymous-v2':
-                spec['execution'] = {'decision_budget_ms': 5000, 'decision_timeout_ms': 8000}
+            execution = anonymous_execution(kind)
+            if execution:
+                spec['execution'] = execution
             return {**spec, 'name': kind, 'category': 'baseline'}
         if kind == 'wait':
             return wait_spec()
-        from generals_baselines import AI_KINDS
         if kind not in AI_KINDS:
-            raise ValueError(f'unknown baseline; choose from {", ".join((*AI_KINDS, "wait"))}')
+            raise ValueError(f'unknown baseline; choose from {", ".join((*AI_KINDS, *ANONYMOUS_KINDS, "wait"))}')
         return {'name': 'random' if kind == 'random' else f'baseline/{kind}',
                 'kind': 'baseline', 'policy': kind}
     if value.startswith('policy/'):
@@ -270,6 +275,11 @@ def select_policy(directory, value, parameters=None, device=None, entries=None):
         entry = next((entry for entry in entries.values() if entry['name'] == value[1:]), None)
         if entry is None:
             raise ValueError('@name must identify a registered native or packaged policy')
+        # This historical entry only describes results for the retired
+        # Human.exe package. Its C++ candidate is not a drop-in replacement.
+        if (entry['name'] == 'anonymous-v2' and entry.get('category') == 'baseline'
+                and entry['kind'] == 'package'):
+            raise ValueError('anonymous-v2 is a historical baseline with no active implementation')
         if entry['name'] == 'WAIT' and entry['kind'] == 'custom' and entry['factory'] == wait_spec()['factory']:
             verify_artifacts(entry)
             return {**wait_spec(), 'execution': entry.get('execution', {})}

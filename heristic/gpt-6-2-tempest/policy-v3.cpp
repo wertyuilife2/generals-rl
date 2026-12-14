@@ -1,0 +1,1963 @@
+// Tempest v3. One independent planner per seat.
+#include "arena_policy.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace tempest {
+constexpr int N = 64 * 64, INF = 10000;
+template <class T> using Grid = std::array<T, N>;
+struct Move {
+    int a = -1, b = -1;
+    bool half = false;
+};
+struct Tile {
+    int side = -3, army = 0, kind = 0, seen = -1;
+    bool rock = false;
+};
+struct Player {
+    int me, w = 0, h = 0, n = 0, t = 0, home = -1, players = 0, live = 0;
+    std::uint64_t rng;
+    const ArenaObservation *o = nullptr;
+    Grid<std::array<int, 4>> adj;
+    Grid<Tile> tile{};
+    // Graph distances to home, owned land, recent enemies and the search target.
+    Grid<int> base, front, enemy, fromGoal, queue;
+    Grid<int> threat, defense;
+    std::vector<int> ours, them, units, kings, towns;
+    // The target belongs to the committed plan. Focus tracks the current estimate.
+    int target = -1, focus = -1, launch = -1, losses = 0;
+    Move last;
+    bool reversed = false;
+    bool repeatsChase(int source, int dest, int opponent, int eta) const {
+        // A second consecutive reversal is usually a chase around a square.
+        // Keep contact and close defence legal even in that case.
+        return reversed && eta > 3 && source == last.b && dest == last.a && dest != opponent;
+    }
+    explicit Player(int seat, std::uint64_t seed) : me(seat), rng(seed | 1) {}
+    unsigned draw() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng >> 32;
+    }
+    bool own(int c) const { return c >= 0 && tile[c].side == me; }
+    bool hostile(int c) const { return c >= 0 && tile[c].side >= 0 && !own(c); }
+    bool open(int c) const { return c >= 0 && !tile[c].rock && (tile[c].kind != 1 || tile[c].side >= 0); }
+    int pop(int c) const { return tile[c].army; }
+    int md(int a, int b) const { return std::abs(a % w - b % w) + std::abs(a / w - b / w); }
+    int growth(int c, int dt) const {
+        return (t + dt) / 50 - t / 50 + (tile[c].kind ? (t + dt) / 2 - t / 2 : 0);
+    }
+    template <class F> void around(int c, int r, F visit) const {
+        for (int y = std::max(0, c / w - r); y <= std::min(h - 1, c / w + r); ++y)
+            for (int x = std::max(0, c % w - r); x <= std::min(w - 1, c % w + r); ++x)
+                visit(y * w + x);
+    }
+    int flood(Grid<int> &d, const std::vector<int> &sources, bool allies = false) {
+        std::fill_n(d.begin(), n, INF);
+        int end = 0;
+        for (int s : sources)
+            if (s >= 0 && d[s]) {
+                queue[end++] = s;
+                d[s] = 0;
+            }
+        for (int i = 0; i < end; ++i) {
+            int c = queue[i];
+            for (int v : adj[c])
+                if ((allies ? own(v) : open(v)) && d[v] == INF) {
+                    d[v] = d[c] + 1;
+                    queue[end++] = v;
+                }
+        }
+        return end;
+    }
+    void init() {
+        w = o->width;
+        h = o->height;
+        n = w * h;
+        players = o->players;
+        for (int c = 0; c < n; ++c)
+            adj[c] = {c >= w ? c - w : -1, c % w + 1 < w ? c + 1 : -1, c + w < n ? c + w : -1,
+                      c % w ? c - 1 : -1};
+    }
+    std::vector<int> contacts;
+    Grid<int> sight{}, firstWave{};
+    int lastTick = -1;
+    bool missedExpansion = false;
+    void read() {
+        t = int(o->tick);
+        observeRival();
+        // Land already held on our first observation has no known capture
+        // time. A takeover cannot establish the initial expansion footprint.
+        if (lastTick < 0 && t > 0 && players == 2 && o->total_land[1 - me] > 1)
+            missedExpansion = true;
+        // A replay takeover or a gap in server frames invalidates a timed schedule.
+        if (t != lastTick + 1) {
+            hiddenStack = -1;
+            orders.clear();
+            target = -1;
+            prep = 0;
+            last = {};
+            reversed = false;
+            if (t >= 16)
+                opening = false;
+        }
+        lastTick = t;
+        // Mutual capture can exchange the generals without ending the duel.
+        if (t && home != o->general_pos) {
+            if (players == 2)
+                tile[home] = {1 - me, 1, 2, t - 1};
+            hiddenStack = -1;
+            reversed = false;
+            last = {};
+            orders.clear();
+            target = -1;
+            prep = 0;
+            opening = false;
+        }
+        home = o->general_pos;
+        live = 0;
+        for (int p = 0; p < players; ++p)
+            live += o->alive[p] != 0;
+        if (players == 2 && !missedExpansion && launch < 0 && o->total_land[1 - me] > 1)
+            launch = t - 1;
+        units.clear();
+        ours.clear();
+        them.clear();
+        towns.clear();
+        kings.clear();
+        std::fill_n(threat.begin(), n, 0);
+        for (int c = 0; c < n; ++c) {
+            Tile &u = tile[c];
+            if (o->visible[c]) {
+                if (hostile(c) && o->owner[c] == me)
+                    ++losses;
+                if ((o->owner[c] < 0 || (o->owner[c] == me && forbidden[c] == t)) && !sight[c])
+                    forbidden[c] = t + 1;
+                u = {o->owner[c], int(std::clamp<std::int64_t>(o->army[c], 0, 500000)), o->structure[c], t,
+                     o->terrain[c] == 1};
+            } else if (own(c)) {
+                // Losing the last source of vision also hides the captor.
+                u = {players == 2 ? 1 - me : -3, 1, u.kind, t - 1};
+            } else if (u.seen < 0)
+                u.rock = o->fog_obstacles[c] != 0;
+            if (hostile(c) && !o->alive[u.side] && !o->visible[c]) {
+                if (u.kind == 2)
+                    u.kind = 1;
+                u.side = -3;
+                u.army = u.kind ? (u.army + 1) / 2 : 0;
+            }
+            if (own(c)) {
+                ours.push_back(c);
+                if (pop(c) > 1)
+                    units.push_back(c);
+            } else if (u.kind == 1 && !u.rock)
+                towns.push_back(c);
+            if (hostile(c)) {
+                if (!sight[c]) {
+                    sight[c] = t + 1;
+                    if (t < 160)
+                        contacts.push_back(c);
+                    if (players == 2 && !missedExpansion && t < 100) {
+                        int limit = std::min(t - launch, int(o->total_land[1 - me]) - 1 + losses);
+                        firstWave[c] = std::max(1, limit);
+                    }
+                }
+                if (u.kind == 2 && o->alive[u.side])
+                    kings.push_back(c);
+                if (t - u.seen < 30)
+                    them.push_back(c);
+                if (u.seen == t) {
+                    for (int v : adj[c])
+                        if (v >= 0)
+                            threat[v] = std::max(threat[v], u.army - 1);
+                }
+            }
+            defense[c] = u.army;
+            if (hostile(c) && u.seen < t) {
+                int age = t - u.seen;
+                int stay = std::min(u.army, 2);
+                defense[c] = stay + (u.army - stay) * 5 / (age + 5) + std::min(5, t / 50 - u.seen / 50);
+                if (u.kind)
+                    defense[c] += std::min(19, (age + 1) / 3);
+            }
+        }
+        flood(base, {home});
+        flood(front, ours);
+        flood(enemy, them);
+        // A neutral city is a destination, never a free transit square. Record
+        // the cost of the last step without propagating through its garrison.
+        for (int c : towns)
+            if (!open(c)) {
+                for (int v : adj[c])
+                    if (open(v)) {
+                        base[c] = std::min(base[c], base[v] + 1);
+                        front[c] = std::min(front[c], front[v] + 1);
+                        enemy[c] = std::min(enemy[c], enemy[v] + 1);
+                    }
+            }
+    }
+
+    // Before cities change hands, the public obstacle mask determines the
+    // starting graph. Cache distances only for possible duel starts.
+    struct Origin {
+        int c;
+        float weight;
+        std::vector<unsigned short> dist;
+    };
+    std::vector<Origin> origins;
+    // mass[c] is the normalised weight of an unseen general at c.
+    // vision[c] is its 3x3 sum, useful for a single step from owned land.
+    Grid<float> mass{}, vision{};
+    int cursor = 0;
+    float openness = 0;
+    float space(const Grid<int> &dist, int count) const {
+        float score = 0, weight = 1;
+        int radius = 1, exits = 0;
+        for (int j = 1; j < count && dist[queue[j]] <= 14; ++j) {
+            int d = dist[queue[j]];
+            while (radius < d) {
+                weight /= radius < 7 ? 1.18f : 1.1f;
+                if (radius < 5)
+                    weight /= 1.6f;
+                ++radius;
+            }
+            if (d != 1 || ++exits <= 3)
+                score += weight;
+        }
+        return score;
+    }
+    // Estimate spawn balance from the public obstacle mask. Spread the BFS work
+    // over the first turns. No map seeds or private state enter this prior.
+    void survey() {
+        if (players != 2 || n > 1050 || cursor == n)
+            return;
+        Grid<int> dist;
+        if (!cursor) {
+            int k = flood(dist, {home});
+            openness = space(dist, k);
+        }
+        for (int jobs = 0; cursor < n && jobs < 65; ++cursor) {
+            int c = cursor;
+            if (!open(c) || base[c] == INF || md(home, c) < 15)
+                continue;
+            ++jobs;
+            int k = flood(dist, {c});
+            float a = space(dist, k);
+            float ratio = std::min(a, openness) / std::max(.01f, std::max(a, openness));
+            float weight = std::exp(-std::max(0.f, .919f - ratio) * 66.f);
+            origins.push_back({c, .003f + weight, {dist.begin(), dist.begin() + n}});
+        }
+    }
+
+    Grid<int> islands{}, forbidden{};
+    Grid<float> trail{};
+    // A player's early land must have been connected to its start through
+    // tiles which were not continuously observed empty. Keep the first
+    // contact in each region to avoid overcounting a long shared front.
+    std::vector<int> clues;
+    Grid<std::array<int, 6>> ranges;
+    void footprint() {
+        clues.clear();
+        if (players != 2 || t < 20)
+            return;
+        for (int v : contacts) {
+            bool fresh = true;
+            for (int a : clues)
+                if (md(a, v) < 5)
+                    fresh = false;
+            if (fresh)
+                clues.push_back(v);
+            if (clues.size() == 6)
+                break;
+        }
+        for (int i = 0; i < int(clues.size()); ++i) {
+            int root = clues[i];
+            int len = 1;
+            queue[0] = root;
+            for (int c = 0; c < n; ++c)
+                ranges[c][i] = INF;
+            ranges[root][i] = 0;
+            for (int j = 0; j < len; ++j) {
+                int c = queue[j];
+                if (ranges[c][i] >= 27)
+                    continue;
+                for (int v : adj[c])
+                    if (open(v) && ranges[v][i] == INF && forbidden[v] < sight[root]) {
+                        ranges[v][i] = ranges[c][i] + 1;
+                        queue[len++] = v;
+                    }
+            }
+        }
+        std::fill_n(islands.begin(), n, 0);
+        auto possible = [&](int c) { return open(c) && !own(c) && (!o->visible[c] || hostile(c)); };
+        for (int root = 0; root < n; ++root)
+            if (islands[root] == 0 && possible(root)) {
+                int len = 1;
+                queue[0] = root;
+                islands[root] = -1;
+                for (int j = 0; j < len; ++j)
+                    for (int v : adj[queue[j]])
+                        if (possible(v) && !islands[v]) {
+                            islands[v] = -1;
+                            queue[len++] = v;
+                        }
+                for (int j = 0; j < len; ++j)
+                    islands[queue[j]] = len;
+            }
+    }
+    // Manhattan loss separates into two one-dimensional weighted sums.
+    // Moving one cell right raises the loss by the mass to the left and
+    // lowers it by the remaining mass. Evaluate all columns in one scan.
+    std::vector<float> lossX, lossY;
+    void expectedDistance() {
+        lossX.assign(w, 0.f);
+        lossY.assign(h, 0.f);
+        for (int c = 0; c < n; ++c)
+            if (mass[c] > 0) {
+                lossX[c % w] += mass[c];
+                lossY[c / w] += mass[c];
+            }
+        auto sweep = [](std::vector<float> &axis) {
+            float cost = 0, prefix = 0;
+            for (int i = 1; i < int(axis.size()); ++i)
+                cost += i * axis[i];
+            for (float &weight : axis) {
+                prefix += weight;
+                weight = cost;
+                cost += 2.f * prefix - 1.f;
+            }
+        };
+        sweep(lossX);
+        sweep(lossY);
+    }
+    // Public land, timing and early contacts give soft evidence. Low likelihood
+    // is not a hard exclusion since land can be lost and recaptured in the fog.
+    void locate() {
+        footprint();
+        focus = -1;
+        std::fill_n(vision.begin(), n, 0.f);
+        std::fill_n(mass.begin(), n, 0.f);
+        float highest = -INF;
+        for (int c : kings) {
+            int p = tile[c].side;
+            float merit = (target == c ? 1.4f : 1.f) / (3 + front[c]) / (35 + o->total_army[p]);
+            if (merit > highest) {
+                highest = merit;
+                focus = c;
+            }
+        }
+        if (focus < 0) {
+            float total = 0;
+            if (cursor == n && !origins.empty()) {
+                for (auto &a : origins) {
+                    int c = a.c;
+                    if (tile[c].seen >= 0)
+                        continue;
+                    float wt = a.weight;
+                    if (t > 45 && islands[c] + losses + 4 < o->total_land[1 - me])
+                        wt *= .015f;
+                    for (int i = 0; i < int(clues.size()); ++i) {
+                        int v = clues[i], d = ranges[c][i], at = sight[v] - 1;
+                        int limit = firstWave[v] > 0 ? firstWave[v] : 26;
+                        if (!missedExpansion && at <= 50)
+                            limit = std::min(limit, std::max(7, launch / 2 + 1));
+                        if (!missedExpansion && at > 50 && at < 70)
+                            limit = std::min(limit, std::max(9, launch / 2 + 3));
+                        float center = std::min(11.f, std::max(4.f, .097f * at));
+                        float likelihood = 1.f / (1.f + .17f * std::abs(center - d));
+                        if (d > limit)
+                            likelihood *= .02f;
+                        if (i >= 2)
+                            likelihood = .5f + .5f * likelihood;
+                        wt *= std::max(.02f, likelihood);
+                    }
+                    if (!them.empty())
+                        wt *= 1.f / (1.f + .12f * enemy[c]);
+                    float nearby = 0, absent = 0;
+                    for (int v : contacts)
+                        if (a.dist[v] <= 6)
+                            nearby += 1.f / (1 + a.dist[v]);
+                    around(c, 3, [&](int v) {
+                        if (a.dist[v] <= 4 && tile[v].seen >= 0 && !sight[v] && tile[v].seen >= 50)
+                            absent += 1.f / (.3f + a.dist[v]);
+                    });
+                    wt *= std::min(4.5f, 1.f + nearby) / (1.f + .38f * absent);
+                    total += mass[c] = wt;
+                }
+            }
+            if (total == 0) {
+                // FFA fronts near a weaker player offer a better chance of a capture.
+                if (players > 2) {
+                    std::fill_n(trail.begin(), n, .15f);
+                    for (int x : them) {
+                        int id = tile[x].side;
+                        float relative =
+                            std::clamp((o->total_army[me] + 12.f) / (o->total_army[id] + 12.f), .4f, 3.f);
+                        around(x, 7, [&](int c) {
+                            int d = md(c, x);
+                            if (d < 8)
+                                trail[c] += relative * relative / (2 + d);
+                        });
+                    }
+                }
+                for (int c = 0; c < n; ++c)
+                    if (tile[c].seen < 0 && base[c] < INF && md(c, home) >= std::max(9, 16 - players)) {
+                        float v = them.empty() ? 1.f : 1.f / (2 + enemy[c]);
+                        if (players > 2)
+                            v *= trail[c] / ((5 + front[c]) * (5 + front[c]));
+                        total += mass[c] = v;
+                    }
+            }
+            // Custom boards may have no plausible standard spawn left.
+            if (total == 0) {
+                for (int c = 0; c < n; ++c)
+                    if (tile[c].seen < 0 && base[c] < INF)
+                        total += mass[c] = (1.f + base[c]) / (2.f + enemy[c]);
+            }
+            if (total > 0) {
+                for (int c = 0; c < n; ++c)
+                    if (mass[c] > 0) {
+                        mass[c] /= total;
+                        around(c, 1, [&](int v) { vision[v] += mass[c]; });
+                    }
+                // Without early exclusions the posterior can cover multiple
+                // unrelated fronts. Prefer local coverage in that case.
+                const bool useLoss = players == 2 && !missedExpansion && t >= 45;
+                if (useLoss)
+                    expectedDistance();
+                for (int c = 0; c < n; ++c)
+                    if (mass[c] > 0) {
+                        float group = 0;
+                        around(c, 3, [&](int v) { group += mass[v]; });
+                        float merit = (group + 2.5f * mass[c] + vision[c]) / (17 + front[c]);
+                        // Prefer a plausible search centre with low expected error,
+                        // but preserve a bonus for revealing a dense cluster early.
+                        if (useLoss) {
+                            float loss = lossX[c % w] + lossY[c / w];
+                            merit = 36.8f * merit - loss;
+                            if (c == target)
+                                merit += .13f;
+                        } else if (c == target)
+                            merit *= 1.06f;
+                        if (merit > highest) {
+                            focus = c;
+                            highest = merit;
+                        }
+                    }
+            }
+        }
+        if (focus < 0)
+            for (int c : them)
+                if (focus < 0 || front[c] < front[focus])
+                    focus = c;
+        flood(fromGoal, {focus});
+    }
+
+    // An opening is a complete schedule up to the first land dividend.
+    // Count distinct free captures that the new units can make on tick 50.
+    bool opening = true;
+    std::array<Move, 50> book{};
+    float bookValue = -1e9f;
+    Grid<int> mark{}, pairing{}, visited{};
+    int trial = 0, search = 0;
+    bool match(int c) {
+        for (int v : adj[c])
+            if (open(v) && mark[v] != trial && visited[v] != search) {
+                visited[v] = search;
+                if (pairing[v] < 0 || match(pairing[v])) {
+                    pairing[v] = c;
+                    return true;
+                }
+            }
+        return false;
+    }
+    void sample() {
+        std::array<Move, 50> path{};
+        std::array<int, 26> land;
+        ++trial;
+        land[0] = home;
+        mark[home] = trial;
+        int size = 1, src = home, g = 1, force = 1;
+        int start = 16 + draw() % 12;
+        float heading = (draw() % 5) * .24f;
+        for (int k = 0; k < 50; ++k) {
+            if (k >= start) {
+                if (force <= 1 || src == home) {
+                    src = home;
+                    force = g;
+                }
+                if (force > 1) {
+                    int dest = -1;
+                    float top = -1e9f;
+                    for (int v : adj[src])
+                        if (open(v) && mark[v] != trial) {
+                            int exits = 0;
+                            for (int x : adj[v])
+                                exits += (open(x) && mark[x] != trial);
+                            float val = (draw() % 1024) / 512.f + .28f * exits + .22f * base[v] -
+                                        heading * fromGoal[v];
+                            if (!exits && force > 2)
+                                val -= 5;
+                            if (val > top) {
+                                top = val;
+                                dest = v;
+                            }
+                        }
+                    if (dest < 0) {
+                        std::array<int, 26> q, first;
+                        q[0] = src;
+                        first[0] = -1;
+                        int len = 1;
+                        ++search;
+                        visited[src] = search;
+                        for (int j = 0; j < len && dest < 0; ++j) {
+                            int c = q[j], d = draw() % 4;
+                            for (int l = 0; l < 4; ++l) {
+                                int v = adj[c][(l + d) % 4];
+                                if (!open(v) || visited[v] == search)
+                                    continue;
+                                if (mark[v] != trial) {
+                                    dest = first[j];
+                                    break;
+                                }
+                                first[len] = j ? first[j] : v;
+                                visited[v] = search;
+                                q[len++] = v;
+                            }
+                        }
+                    }
+                    if (dest < 0)
+                        break;
+                    path[k] = {src, dest};
+                    if (src == home)
+                        g = 1;
+                    --force;
+                    if (mark[dest] != trial) {
+                        land[size++] = dest;
+                        mark[dest] = trial;
+                    } else
+                        force += (dest == home ? g : 1);
+                    src = dest;
+                    if (src == home)
+                        g = force;
+                }
+            }
+            if (k % 2)
+                ++g;
+        }
+        if (size < 20 && bookValue > 270)
+            return;
+        int stride = 0, forward = 0, fan = 0;
+        float center = 0;
+        for (int i = 0; i < size; ++i) {
+            int c = land[i], delta = fromGoal[home] - fromGoal[c];
+            stride = std::max(stride, base[c]);
+            forward = std::max(forward, delta);
+            center += delta;
+            for (int v : adj[c])
+                if (v >= 0)
+                    pairing[v] = -1;
+        }
+        for (int i = 1; i < size; ++i) {
+            ++search;
+            fan += match(land[i]);
+        }
+        float val = 10.f * size + 3.f * fan + 1.6f * forward + .075f * center + .45f * stride;
+        if (val > bookValue) {
+            book = path;
+            bookValue = val;
+        }
+    }
+
+    // Supply trees point towards a staging tile. For each subtree keep the
+    // best connected selection at every move count. Delaying the branch
+    // containing the general lets it grow until it has to leave.
+    static constexpr int B = 48;
+    struct Branch {
+        int parent, depth, cap;
+        std::array<int, B + 1> value;
+        std::array<bool, B + 1> hasHome;
+        std::array<signed char, B + 1> take;
+    };
+    Grid<Branch> dp;
+    Grid<int> layer;
+    int gather(int root, int budget) {
+        // Cap work even on a large fully occupied map. A BFS prefix is closed under parents.
+        int count = std::min(384, flood(layer, {root}, true));
+        while (count > 0 && layer[queue[count - 1]] > budget)
+            --count;
+        for (int i = 0; i < count; ++i) {
+            int c = queue[i];
+            auto &a = dp[c];
+            a.parent = -1;
+            a.depth = layer[c];
+            a.cap = 0;
+            a.value[0] = threat[c] >= pop(c) ? 0 : pop(c) - 1;
+            a.hasHome[0] = c == home;
+            int merit = -INF;
+            for (int v : adj[c])
+                if (own(v) && layer[v] < a.depth) {
+                    int score = std::min(400, pop(v)) * 2 + (v == home ? 500 : 0) - std::min(100, base[v]);
+                    if (score > merit) {
+                        merit = score;
+                        a.parent = v;
+                    }
+                }
+        }
+        for (int i = count - 1; i > 0; --i) {
+            int c = queue[i];
+            auto &a = dp[c], &p = dp[a.parent];
+            int top = std::min(budget - p.depth, p.cap + a.cap + 1);
+            // Descending budgets keep the old parent row intact for this child.
+            for (int j = top; j >= 1; --j) {
+                int value = (j <= p.cap ? p.value[j] : -1000000000);
+                int pick = 0;
+                for (int cost = std::max(1, j - p.cap); cost <= std::min(j, a.cap + 1); ++cost) {
+                    int v = p.value[j - cost] + a.value[cost - 1];
+                    if (v > value) {
+                        value = v;
+                        pick = cost;
+                    }
+                }
+                p.value[j] = value;
+                if (pick)
+                    p.hasHome[j] = p.hasHome[j - pick] || a.hasHome[pick - 1];
+                a.take[j] = static_cast<signed char>(pick);
+            }
+            p.cap = top;
+        }
+        return count;
+    }
+    // Children were merged in reverse BFS order. Unpack those choices in
+    // forward order, then execute the selected moves from leaves to root.
+    Grid<int> selected;
+    void unpack(int root, int count, int cost, std::vector<Move> &line) {
+        for (int i = 0; i < count; ++i)
+            selected[queue[i]] = -1;
+        selected[home] = -1;
+        selected[root] = cost;
+        for (int i = 1; i < count; ++i) {
+            int c = queue[i], &k = selected[dp[c].parent];
+            if (k <= 0)
+                continue;
+            int picked = dp[c].take[k];
+            k -= picked;
+            selected[c] = picked - 1;
+        }
+
+        int delay = 0;
+        if (layer[home] <= cost && selected[home] >= 0) {
+            for (int c = home; c != root; c = dp[c].parent) {
+                selected[c] = 2;
+                ++delay;
+            }
+        }
+        for (int i = count - 1; i > 0; --i) {
+            int c = queue[i];
+            if (selected[c] == 0)
+                line.push_back({c, dp[c].parent});
+        }
+        if (delay)
+            for (int c = home; c != root; c = dp[c].parent)
+                line.push_back({c, dp[c].parent});
+    }
+    struct Choice {
+        Move move;
+        float value = -1;
+        void offer(Move m, float score) {
+            if (score > value) {
+                value = score;
+                move = m;
+            }
+        }
+    };
+    Choice choice;
+    int danger = -1;
+    Grid<int> arrival;
+
+    int striker = -1;
+
+    // Estimate the earliest viable arrival. Work backwards along shortest paths.
+    // marchCost[c] is the minimum army before entering c (leave one behind,
+    // then fight or merge). Only the target gets future production here.
+    // The enemy gets one extra unit of slack on multi-step routes.
+    struct Race {
+        int origin = -1, d = INF, power = 0;
+        Move next;
+    };
+    enum class Mission { Estimate, Capture, Probe };
+    Grid<int> marchCost, marchDist;
+    Race march(int goal, const Grid<int> &distance, const std::vector<int> &starts, bool friendly,
+               int radius, Mission mission = Mission::Estimate) {
+        Race result;
+        int far = 0;
+        if (goal < 0)
+            return result;
+        for (int s : starts)
+            if (distance[s] > 0 && distance[s] <= radius && pop(s) >= 4 && tile[s].seen == t) {
+                far = std::max(far, distance[s]);
+            }
+        if (!far)
+            return result;
+        int len = flood(marchDist, {goal});
+        marchCost[goal] = 1 + defense[goal];
+        Grid<int> advance;
+        for (int i = 1; i < len; ++i) {
+            int c = queue[i];
+            if (marchDist[c] > far)
+                break;
+            int dest = -1, cost = 1000000000;
+            for (int v : adj[c])
+                if (open(v) && marchDist[v] + 1 == marchDist[c]) {
+                    if (marchCost[v] < cost) {
+                        cost = marchCost[v];
+                        dest = v;
+                    }
+                }
+            advance[c] = dest;
+            marchCost[c] =
+                std::max(1, cost + 1 + (own(c) == friendly && tile[c].side >= 0 ? -defense[c] : defense[c]));
+        }
+        for (int s : starts)
+            if (distance[s] > 0 && distance[s] <= far && tile[s].seen == t && pop(s) >= 4) {
+                if (marchDist[s] != distance[s])
+                    continue;
+                int d = distance[s], v = advance[s];
+                if (v < 0)
+                    continue;
+                int force = pop(s) - marchCost[v] - growth(goal, d - 1);
+                if (!friendly && d > 1)
+                    force += 1;
+                if (force <= 0)
+                    continue;
+                // Filter before ranking. A small nearby scout can reach a
+                // hypothesis, yet have too few troops left to exploit it.
+                if (mission != Mission::Estimate &&
+                    (pop(s) <= threat[s] || (!own(v) && pop(s) <= defense[v] + 1)))
+                    continue;
+                if (mission == Mission::Capture && s == home && live > 2 && guardHome >= 2)
+                    continue;
+                if (mission == Mission::Probe &&
+                    ((d >= 6 && force < .19f * pressure * rival.concentration) ||
+                     force < std::min(24.f, 4.f + .23f * pressure) || (s != striker && d >= 10)))
+                    continue;
+                if (d < result.d || (d == result.d && force > result.power))
+                    result = {s, d, force, {s, v}};
+            }
+        return result;
+    }
+
+    // Keep distinct estimates for every opponent. Attacking a weaker
+    // neighbour should not require matching the largest army on the board.
+    int guardHome = 0;
+    void fronts() {
+        guardHome = 0;
+        if (players <= 2 || t < 60)
+            return;
+        std::array<int, 8> dangerBySide{}, deployed{};
+        int deadline = INF;
+        for (int e : them) {
+            int p = tile[e].side;
+            if (tile[e].seen != t)
+                continue;
+            if (tile[e].kind != 2)
+                deployed[p] = std::max(deployed[p], pop(e) - 1);
+            int d = base[e];
+            if (d > 13 || pop(e) < 8)
+                continue;
+            int incoming = pop(e) - 2 * d;
+            dangerBySide[p] = std::max(dangerBySide[p], incoming);
+            if (incoming > pop(home))
+                deadline = std::min(deadline, d);
+        }
+        // One stack per side can approach at a time. Two distinct players can
+        // threaten from different directions, even in the same tick.
+        std::sort(dangerBySide.begin(), dangerBySide.end());
+        guardHome = dangerBySide[7] + dangerBySide[6] / 2;
+        if (kings.empty())
+            return;
+        int goal = -1, opposing = pressure;
+        float best = -1;
+        Race direct;
+        for (int c : kings) {
+            if (front[c] >= INF)
+                continue;
+            int p = tile[c].side;
+            int mobile =
+                std::max(0, int(std::min<std::int64_t>(1000000, o->total_army[p] - o->total_land[p])));
+            int reserve = std::max(defense[c], mobile - deployed[p]);
+            Race run;
+            if (front[c] <= 12) {
+                flood(fromGoal, {c});
+                run = march(c, fromGoal, units, true, 12, Mission::Capture);
+            }
+            float bounty = std::min(140.f, 12.f + o->total_land[p] + 12.f * o->total_cities[p]);
+            float val = (25.f + bounty) / (4 + front[c]) / (15 + reserve);
+            if (c == target)
+                val *= 1.25f;
+            if (run.origin >= 0 && run.d < deadline) {
+                val += 100 + std::min(20, run.power) * .1f + 30.f / (2 + run.d);
+            } else
+                run = {};
+            if (val > best) {
+                best = val;
+                goal = c;
+                direct = run;
+                opposing = std::min(pressure, std::max(10, reserve));
+            }
+        }
+        if (goal < 0) {
+            flood(fromGoal, {focus});
+            return;
+        }
+        if (target >= 0 && target != goal && tile[target].kind == 2)
+            orders.clear();
+        pressure = opposing;
+        focus = goal;
+        flood(fromGoal, {goal});
+        if (direct.origin >= 0)
+            choice.offer(direct.next, 26000 + direct.power);
+    }
+    Move reserveHome(Move m) {
+        if (players <= 2 || live <= 2 || m.a != home || m.b < 0 || guardHome < 3 || base[m.b] >= INF ||
+            choice.value >= 5000 || hostile(m.b))
+            return m;
+        if (own(m.b) || pop(home) / 2 > defense[m.b])
+            m.half = true;
+        return m;
+    }
+
+    // Keep an estimate in [0,1] of the recent expansion rate, the fraction
+    // of mobile army in one stack, and evidence of movement towards home.
+    struct Rival {
+        int land = -1, army = 0, breach = -1, damage = 0, breachLoss = 0;
+        float expansion = .5f, concentration = .5f, advance = 0.f;
+    } rival;
+    // Called before read() replaces the previous frame. Count an enemy capture
+    // even when we captured one of its squares on the same tick.
+    void observeRival() {
+        if (players != 2)
+            return;
+        const int other = 1 - me;
+        int land = int(o->total_land[other]);
+        int army = int(std::min<std::int64_t>(1000000, o->total_army[other]));
+        if (t != lastTick + 1 || home != o->general_pos)
+            rival = {};
+        if (rival.land >= 0) {
+            rival.breach = -1;
+            rival.breachLoss = 0;
+            for (int c : ours)
+                if (!o->visible[c] || o->owner[c] != me) {
+                    rival.breach = c;
+                    break;
+                }
+            bool taken = hostile(last.b) && o->visible[last.b] && o->owner[last.b] == me;
+            bool expanded = land + taken > rival.land || rival.breach >= 0;
+            rival.expansion += .12f * (float(expanded) - rival.expansion);
+            rival.advance *= .83f;
+            if (rival.breach >= 0 && base[rival.breach] <= 14)
+                rival.advance += .38f * (1.f - rival.advance);
+            // Income is credited after combat. Territory growth increases
+            // dispersed reserves without instantly concentrating them.
+            int produced = (t % 50 == 0 ? land : 0) + (t % 2 == 0 ? 1 + int(o->total_cities[other]) : 0);
+            rival.damage = std::max(0, rival.army + produced - army);
+            // We may have attacked a second enemy stack in the same tick.
+            // Only the garrison on the lost tile fought the hidden arrival.
+            if (rival.breach >= 0)
+                rival.breachLoss = std::min(rival.damage, pop(rival.breach));
+            float strength = rival.concentration * std::max(0, rival.army - rival.land);
+            strength += (expanded ? -.6f : 1.1f) - .65f * rival.damage;
+            rival.concentration = std::clamp(strength / std::max(1, army - land), 0.f, 1.f);
+        }
+        rival.land = land;
+        rival.army = army;
+    }
+    // Propagate all feasible hidden locations of the main threat. Their
+    // armies are alternatives, so merge by maximum rather than addition.
+    struct Trace {
+        int cell, army;
+    };
+    std::vector<Trace> traces;
+    std::vector<int> touched;
+    Grid<int> possiblePower{};
+    int hiddenStack = -1, lastContactTick = -1, hiddenPower = 0;
+    void trackThreat() {
+        if (players != 2)
+            return;
+        int greatest = -1, visible = 0, peak = 0;
+        for (int v : them)
+            if (tile[v].seen == t) {
+                visible += pop(v);
+                peak = std::max(peak, pop(v));
+                if (pop(v) > std::max(11, 2 * base[v]) &&
+                    (greatest < 0 || pop(v) - 2 * base[v] > pop(greatest) - 2 * base[greatest]))
+                    greatest = v;
+            }
+        int unseen = std::max(0, rival.army - visible);
+        float mobile = std::max(1, rival.army - rival.land);
+        rival.concentration = std::min(1.f, std::clamp(rival.concentration, std::max(0, peak - 1) / mobile,
+                                                       std::max({0, peak - 1, unseen - 1}) / mobile));
+        if (t < 70)
+            return;
+        if (greatest >= 0) {
+            if (hiddenStack >= 0 && base[greatest] < base[hiddenStack] && md(greatest, hiddenStack) == 1)
+                rival.advance += .5f * (1.f - rival.advance);
+            hiddenStack = greatest;
+            lastContactTick = t;
+            hiddenPower = pop(greatest);
+            traces.assign(1, {greatest, hiddenPower});
+            return;
+        }
+        if (hiddenStack < 0 || t > lastContactTick + 5 || unseen < 5) {
+            hiddenStack = -1;
+            traces.clear();
+            return;
+        }
+        auto consider = [&](int c, int force) {
+            if (!open(c) || tile[c].seen == t || base[c] >= INF)
+                return;
+            force = std::min(unseen, force + (t % 50 == 0));
+            if (force <= possiblePower[c])
+                return;
+            if (!possiblePower[c])
+                touched.push_back(c);
+            possiblePower[c] = force;
+        };
+        for (auto v : traces) {
+            consider(v.cell, v.army);
+            for (int c : adj[v.cell])
+                // Only one order per tick. If our territory was captured the
+                // only possible move was into the lost cell.
+                if (rival.breach < 0 || c == rival.breach)
+                    consider(c, v.army - 1 - rival.breachLoss);
+        }
+        traces.clear();
+        hiddenStack = -1;
+        for (int c : touched) {
+            int army = possiblePower[c];
+            possiblePower[c] = 0;
+            traces.push_back({c, army});
+            if (hiddenStack < 0 || army - 2 * base[c] > hiddenPower - 2 * base[hiddenStack]) {
+                hiddenStack = c;
+                hiddenPower = army;
+            }
+        }
+        touched.clear();
+    }
+    void reinforceFromMemory() {
+        if (hiddenStack < 0 || t <= lastContactTick || t > lastContactTick + 5 || choice.value > 10000 ||
+            pressure < 12)
+            return;
+        int eta = base[hiddenStack];
+        if (eta <= 1 || eta > 15 || hiddenPower < pop(home) + 2 * eta || pressure < pop(home) + eta)
+            return;
+        // An ageing, distant contact is less urgent without signs of pursuit.
+        if (eta > 6 && t - lastContactTick > 2 && rival.advance < .15f && rival.expansion > .5f)
+            return;
+        int count = gather(home, eta);
+        int k = dp[home].cap;
+        int need = hiddenPower - eta - growth(home, eta - 1);
+        // The DP stores movable units, excluding the one left on the tile.
+        // A tie leaves the defender in control.
+        while (k > 0 && dp[home].value[k - 1] + 1 >= need)
+            --k;
+        std::vector<Move> moves;
+        unpack(home, count, k, moves);
+        for (auto m : moves)
+            if (valid(m)) {
+                choice.offer(m, 5100);
+                break;
+            }
+    }
+    // A probe that can continue beyond its target may trade surplus army
+    // for information, but never additional distance. Compare whole routes.
+    Move probeStep(const Race &probe) {
+        if (probe.power < 7)
+            return probe.next;
+        int c = probe.origin;
+        routesTo(focus);
+        float best = -1e9f;
+        Move next = probe.next;
+        for (int v : adj[c])
+            if (open(v) && route[v] + 1 == route[c]) {
+                int add = own(v) ? pop(v) : -defense[v];
+                if (pop(c) + add <= threat[v] + 1 || (v != probe.next.b && pop(c) - costTo[v] < 5))
+                    continue;
+                float value = coverageOnRoute(c, focus, v) * 20.f + std::clamp(add, -9, 6) +
+                              1.4f * hostile(v) - .32f * std::min(30, threat[v]);
+                if (value > best) {
+                    best = value;
+                    next.b = v;
+                }
+            }
+        return next;
+    }
+    // A known general can justify racing to a simultaneous capture. A search
+    // target requires a head start and spare army. Otherwise try to cut the
+    // enemy's route or bring reinforcements home before its arrival.
+    void raceToGeneral() {
+        if (players != 2 || t < 60 || units.empty())
+            return;
+        Race counter = march(home, base, them, false, 18);
+        if (!kings.empty()) {
+            Race finish = march(focus, fromGoal, units, true, 18, Mission::Capture);
+            if (finish.origin >= 0 && finish.d <= counter.d) {
+                choice.offer(finish.next, 30000 + finish.power);
+                return;
+            }
+        } else if (t >= 72 && focus >= 0) {
+            Race probe = march(focus, fromGoal, units, true, 16, Mission::Probe);
+            if (probe.origin >= 0 && probe.d + 1 < counter.d) {
+                choice.offer(probeStep(probe), 34 + probe.power * .1f);
+            }
+        }
+        if (choice.value >= 5000 || counter.origin < 0 || counter.d <= 1)
+            return;
+        int e = counter.origin, d = counter.d;
+        if (kings.empty() && striker >= 0 && fromGoal[striker] < d - 3 && fromGoal[striker] <= 6 &&
+            pop(striker) > fromGoal[striker] * 2 + 15)
+            return;
+        flood(arrival, {e});
+        float best = 0;
+        Move block;
+        for (int s : units) {
+            if (s == home || pop(s) < 3 || arrival[s] > d + 1 || base[s] > d + 1)
+                continue;
+            for (int v : adj[s]) {
+                if (!open(v) || arrival[v] >= arrival[s])
+                    continue;
+                int off = arrival[v] + base[v] - d;
+                if (v != e && !own(v) && pop(s) <= defense[v] + 1)
+                    continue;
+                int worth = std::min(counter.power + 3, pop(s) - 1 + (own(v) ? pop(v) : 0));
+                if (v != e && worth < std::min(7, counter.power / 2))
+                    continue;
+                float score =
+                    2 * worth - 1.35f * off - 1.f * arrival[v] - (last.a == v && s == last.b ? 4 : 0);
+                if (repeatsChase(s, v, e, d))
+                    continue;
+                if (v == e)
+                    score += 20;
+                if (score > best) {
+                    best = score;
+                    block = {s, v};
+                }
+            }
+        }
+        if (best > 0) {
+            choice.offer(block, 16000 + best);
+            return;
+        }
+        int count = gather(home, d);
+        auto &row = dp[home];
+        int k = row.cap;
+        if (row.value[k] + 1 - pop(home) < counter.power - 3)
+            return;
+        while (k > 0 && row.value[k - 1] >= pop(home) + counter.power)
+            --k;
+        std::vector<Move> moves;
+        unpack(home, count, k, moves);
+        for (auto m : moves)
+            if (valid(m)) {
+                choice.offer(m, 14500);
+                return;
+            }
+    }
+    void respond() {
+        danger = -1;
+        striker = -1;
+        int worst = 0;
+        for (int e : them) {
+            if (tile[e].seen != t || pop(e) < 3 || base[e] > 20)
+                continue;
+            int value = pop(e) - base[e] * 2;
+            if (value > worst) {
+                worst = value;
+                danger = e;
+            }
+        }
+        for (int s : units)
+            if (striker < 0 || pop(s) > pop(striker))
+                striker = s;
+        if (danger < 0 || striker < 0)
+            return;
+        int e = danger, d = base[e];
+        if (d == 1 && pop(e) > pop(home) + 1) {
+            int best = 0;
+            for (int s : adj[home])
+                if (own(s) && pop(s) > best && pop(s) > 1) {
+                    choice.offer({s, home}, 10000 + pop(s));
+                    best = pop(s);
+                }
+            for (int s : adj[e])
+                if (own(s) && s != home && pop(s) > 1)
+                    choice.offer({s, e}, 10000 + pop(s));
+            if (choice.value >= 5000)
+                return;
+        }
+        if (pop(e) < std::max(9, 3 * d) && d >= 3)
+            return;
+        if (d > 1 && pop(e) < pop(home) + 1 && pop(e) < 12)
+            return;
+        if (pop(striker) > fromGoal[striker] * 2 + 12 && fromGoal[striker] < d + 1 &&
+            (fromGoal[striker] <= 8 || !kings.empty()))
+            return;
+        flood(arrival, {e});
+        for (int s : units) {
+            int x = arrival[s];
+            if ((x > 1 && base[s] > d) || x > d || x >= 14 || pop(s) < std::max(3, std::min(16, pop(e) / 3)))
+                continue;
+            if (s == home && ((x == 1 && pop(s) <= pop(e) + 1) || (x > 1 && pop(s) < pop(e))))
+                continue;
+            for (int v : adj[s])
+                if (open(v) && arrival[v] < x) {
+                    int bonus = own(v) ? pop(v) : -defense[v];
+                    if (v != e && pop(s) + bonus <= 2)
+                        continue;
+                    int off = base[v] + arrival[v] - d;
+                    float gain =
+                        0.25f * std::clamp(bonus, -20, 20) + std::min(pop(s), pop(e)) * 1.f / x - 1.6f * off;
+                    if (v == e)
+                        gain += 100;
+                    if (repeatsChase(s, v, e, d))
+                        continue;
+                    if (off >= 2 && x >= d && x > 1)
+                        continue;
+                    choice.offer({s, v}, 6000 + gain);
+                }
+        }
+        if (choice.value >= 5000)
+            return;
+        if (worst <= pop(home))
+            return;
+        int count = gather(home, d);
+        int k = dp[home].cap;
+        if (dp[home].value[k] + 2 * d + 2 < worst)
+            return;
+        while (k > 0 && dp[home].value[k - 1] >= std::min(dp[home].value[k], worst + 2))
+            --k;
+        std::vector<Move> rescue;
+        unpack(home, count, k, rescue);
+        for (auto m : rescue)
+            if (pop(m.a) > 1) {
+                choice.offer(m, 5000);
+                break;
+            }
+    }
+    // Score open walks by their land swing and the force left at the end.
+    // An occupied enemy tile changes both players' income on the next pulse.
+    static constexpr int depth = 17;
+    struct Walk {
+        std::array<int, depth + 1> path;
+        int force;
+        float gain, rank, coverage;
+    };
+    float discounted(float gain, int step) const { return gain / (1.f + .075f * (step - 1)); }
+    // On a cardinal move only three new squares can enter the 3x3 view.
+    // Charge a hypothesis on the first step that would reveal it, including
+    // on paths that turn back alongside an earlier segment.
+    float newlyVisible(const int *path, int length, int next) const {
+#ifdef TEMPEST_NO_ROUTE_VISION
+        return 0;
+#endif
+        if (vision[next] == 0)
+            return 0;
+        int previous = path[length - 1];
+        int dx = next % w - previous % w, dy = next / w - previous / w;
+        float result = 0;
+        for (int i = -1; i <= 1; ++i) {
+            int x = next % w + dx + i * dy, y = next / w + dy + i * dx;
+            if (x < 0 || x >= w || y < 0 || y >= h || mass[y * w + x] == 0)
+                continue;
+            bool fresh = true;
+            for (int j = length - 2; j >= 0; --j)
+                if (std::abs(x - path[j] % w) <= 1 && std::abs(y - path[j] / w) <= 1) {
+                    fresh = false;
+                    break;
+                }
+            if (fresh)
+                result += mass[y * w + x];
+        }
+        return result;
+    }
+
+    // Score both information and the ability to capitalise on the contact.
+    // A one-unit scout can reveal a king, but usually cannot finish the game.
+    Grid<float> bestProbe;
+    Grid<int> probeNext;
+    float probeValue(int s, int v, int d, int force, float coverage, float income) const {
+        float detour = std::max(0, d + fromGoal[v] - fromGoal[s]);
+        float strength = std::min(1.f, .55f + force / 48.f);
+        return (coverage * strength + .002f * income - .004f * detour) / (4.f + d);
+    }
+    std::vector<Walk> pool, frontier;
+    Grid<int> slot;
+    int pressure = 0;
+    void field() {
+        // Before the second land bonus, prioritise a chain of cheap captures.
+        const bool earlyRaid = t >= 65 && t < 100;
+        pool.clear();
+        std::fill_n(bestProbe.begin(), n, 0.f);
+        for (int c : units) {
+            if (c == home && (threat[home] > 1 || (t > 60 && t < 68) || (t >= 87 && pop(c) < .5f * pressure)))
+                continue;
+            Walk wv{};
+            wv.path[0] = c;
+            wv.force = pop(c);
+            pool.push_back(wv);
+        }
+        for (int d = 1; d <= depth && !pool.empty(); ++d) {
+            frontier.clear();
+            std::fill_n(slot.begin(), n, -1);
+            for (const auto &a : pool) {
+                int s = a.path[0], c = a.path[d - 1];
+                for (int v : adj[c]) {
+                    if (v < 0 || tile[v].rock ||
+                        std::find(a.path.begin(), a.path.begin() + d, v) != a.path.begin() + d)
+                        continue;
+                    if (d == 1 && threat[c] >= pop(c) && (!hostile(v) || pop(v) <= pop(c)))
+                        continue;
+                    bool ally = own(v), foe = hostile(v);
+                    int guard = defense[v] + (tile[v].side >= 0 ? growth(v, d - 1) : 0);
+                    int power = a.force - 1 + (ally ? guard : -guard);
+                    if (power < 1)
+                        continue;
+                    if (tile[v].kind == 1 && !ally && !foe && guard > 20)
+                        continue;
+                    float gain = a.gain;
+                    if (ally)
+                        gain -= earlyRaid ? .17f : .13f;
+                    else {
+                        gain += foe ? (earlyRaid ? 3.7f : 3.15f) : 1.f;
+                        if (foe && tile[v].kind == 1)
+                            gain += earlyRaid ? 22 : 28;
+                        if (foe && tile[v].kind == 2)
+                            gain += earlyRaid ? 360 : 400;
+                        if (foe && !earlyRaid)
+                            gain += .13f * std::min(22, guard);
+                        if (tile[v].seen < 0)
+                            gain += earlyRaid ? .1f : .19f;
+                        if (!foe && guard > 0)
+                            gain -= (earlyRaid ? .95f : .65f) * guard;
+                        if (d < 4 && threat[v] >= power)
+                            gain -= (earlyRaid ? .8f : .65f) * std::min(16, power);
+                    }
+                    int first = d == 1 ? v : a.path[1];
+                    float coverage = a.coverage;
+                    if (!ally && kings.empty() && vision[v] > 0) {
+                        float discovered = newlyVisible(a.path.data(), d, v);
+                        coverage += discounted(discovered, d);
+                        if (discovered > 0 && d <= 16) {
+                            float q = probeValue(s, v, d, power, coverage, gain);
+                            if (q > bestProbe[s]) {
+                                bestProbe[s] = q;
+                                probeNext[s] = first;
+                            }
+                        }
+                    }
+                    float progress = std::clamp(fromGoal[s] - fromGoal[v], -20, 20);
+                    float merit = gain + .42f * progress + .08f * std::min(30, power) +
+                                  coverage * (t < 100 ? 9.f : 20.f);
+                    if (earlyRaid) {
+                        merit = gain + .3f * progress + .04f * std::min(18, power) + coverage * 5.f;
+                        if (d > 100 - t && gain < 180)
+                            merit -= 5 * (d - (100 - t));
+                    }
+                    float value = merit / (d + 1.6f);
+                    if (d == 1 && !ally)
+                        value = std::max(value, foe ? 1.55f : 0.87f);
+                    if (d == 1 && !ally && !foe && s != home && pop(s) <= 3 && threat[v] <= 1) {
+                        int exits = 0;
+                        for (int x : adj[v])
+                            exits += open(x) && !own(x);
+                        value = 1.48f + .016f * std::min(17, base[v]) + .032f * exits +
+                                .02f * (fromGoal[s] - fromGoal[v]);
+                    }
+                    if (s == last.b && first == last.a)
+                        value *= .4f;
+                    choice.offer({s, first}, value);
+                    if (power < 2 || d == depth)
+                        continue;
+                    float rank = merit + .11f * std::min(40, power);
+                    int &idx = slot[v];
+                    if (idx >= 0 && frontier[idx].rank >= rank)
+                        continue;
+                    if (idx < 0) {
+                        idx = int(frontier.size());
+                        frontier.push_back(a);
+                    }
+                    auto &b = frontier[idx];
+                    b = a;
+                    b.path[d] = v;
+                    b.force = power;
+                    b.gain = gain;
+                    b.coverage = coverage;
+                    b.rank = rank;
+                }
+            }
+            // One survivor per endpoint, then a global beam bound.
+            if (frontier.size() > 40) {
+                std::nth_element(frontier.begin(), frontier.begin() + 40, frontier.end(),
+                                 [](auto &a, auto &b) { return a.rank > b.rank; });
+                frontier.resize(40);
+            }
+            pool.swap(frontier);
+        }
+    }
+    std::vector<Move> orders;
+    int entered = -1, prep = 0;
+    float quality = 0;
+    Grid<int> route, link, costTo;
+    Grid<float> prizes;
+    float coverageOnRoute(int c, int goal, int nextStep) const {
+        int routePath[25] = {c};
+        int d = 0;
+        float value = 0;
+        while (c != goal && d < 24) {
+            c = d == 0 ? nextStep : link[c];
+            value += discounted(newlyVisible(routePath, d + 1, c), d + 1);
+            routePath[++d] = c;
+        }
+        return value;
+    }
+    // Shortest paths form a DAG. For each approach compare the *union* of
+    // the views along its suffix, keeping troop cost and captures separate.
+    int routeGoal = -1;
+    void routesTo(int goal) {
+        if (routeGoal == goal)
+            return;
+        routeGoal = goal;
+        bool explore = tile[goal].kind == 0 && kings.empty();
+        int count = flood(route, {goal});
+        link[goal] = -1;
+        costTo[goal] = 1 + defense[goal];
+        prizes[goal] = 0;
+        for (int i = 1; i < count; ++i) {
+            int c = queue[i];
+            float best = -1e30f;
+            for (int v : adj[c])
+                if (open(v) || v == goal) {
+                    if (route[v] + 1 != route[c])
+                        continue;
+                    int cost = costTo[v] + 1 + (own(c) ? -std::min(5, pop(c)) : defense[c]);
+                    float value = prizes[v] + (hostile(c) ? 2.4f : own(c) ? -.5f : 1.f);
+                    float score = 2 * value - cost;
+                    if (explore && route[c] <= 18)
+                        score += 28.f * coverageOnRoute(c, goal, v);
+                    if (score > best) {
+                        best = score;
+                        link[c] = v;
+                        costTo[c] = cost;
+                        prizes[c] = value;
+                    }
+                }
+        }
+    }
+    // Compare the staging points by gathering time, arrival strength,
+    // conquered income and the chance to reveal the general en route.
+    void plan(int goal, float reward) {
+        bool city = tile[goal].kind == 1;
+        bool king = tile[goal].kind == 2;
+        routesTo(goal);
+        std::vector<int> gates;
+        for (int c : ours)
+            if (route[c] > 0 && route[c] < INF && !own(link[c]) && threat[c] < std::max(2, pop(c)))
+                gates.push_back(c);
+        auto rank = [&](int c) {
+            return route[c] + .10f * costTo[link[c]] - .15f * prizes[link[c]] - .12f * std::min(100, pop(c));
+        };
+        std::sort(gates.begin(), gates.end(), [&](int a, int b) { return rank(a) < rank(b); });
+        int limit = city ? 3 : 7;
+        for (int r = 0; r < std::min(limit, int(gates.size())); ++r) {
+            int c = gates[r], d = route[c];
+            if (d > (city ? 12 : 65))
+                continue;
+            float reveal = city || king ? 0.f : coverageOnRoute(c, goal, link[c]);
+            // Budget both assembly and travel against the next land bonus.
+            // Keep a minimum assembly window for long or late expeditions.
+            int until = 50 - t % 50;
+            int cap = (city || players != 2) ? 35 : std::clamp(until - d - 3, 16, 32);
+            int budget = std::min((t < 100 ? 10 : cap), int(ours.size()) - 1);
+            int size = gather(c, budget);
+            int bestK = -1;
+            for (int k = 0; k <= dp[c].cap; ++k) {
+                int force = dp[c].value[k] + 1;
+                // The general produces while the other branches consolidate.
+                if (dp[c].hasHome[k])
+                    force += growth(home, k - layer[home]);
+                if (force <= 1 || (k == 0 && threat[c] >= pop(c)))
+                    continue;
+                int spare = force - costTo[link[c]];
+                if (king || (city && hostile(goal)))
+                    spare -= std::min(13, (k + d - 1) / 3);
+                if (spare <= 0)
+                    continue;
+                float merit = 0;
+                if (city) {
+                    merit = reward / (k + d + 3);
+                } else {
+                    int reserve = std::max(0, pressure - (king ? defense[goal] : 0));
+                    float need = players == 2
+                                     ? 4.f + (.27f + .20f * rival.concentration) * reserve + .4f * d
+                                     : 6.f + .53f * reserve + .5f * d;
+                    need = std::min(130.f, t < 100 ? 2.f + .14f * pressure : need);
+                    float ratio = std::min(1.0f, spare / need);
+                    float success = ratio * ratio;
+                    // Avoid emptying home for a speculative expedition while
+                    // the opponent is closing in or taking land quickly.
+                    if (players == 2 && !king && (rival.advance > .28f || rival.expansion > .7f) &&
+                        dp[c].hasHome[k] && k > 4)
+                        success *= .7f;
+                    if (players == 2 && !king && k > 9 && k + d > until - 6)
+                        success *= .8f;
+                    if (players == 2 && !king && k + d >= until && k > 6)
+                        success *= .67f;
+                    merit = (reward * (1.f + .5f * reveal) * std::max(king ? .25f : .06f, success) +
+                             prizes[link[c]]) /
+                            (k + d + 5);
+                }
+                if (merit > quality) {
+                    quality = merit;
+                    bestK = k;
+                }
+            }
+            if (bestK < 0)
+                continue;
+            orders.clear();
+            unpack(c, size, bestK, orders);
+            prep = int(orders.size());
+            for (int u = c; u != goal; u = link[u])
+                orders.push_back({u, link[u]});
+            target = goal;
+            entered = t;
+        }
+    }
+    bool valid(Move m) const { return own(m.a) && pop(m.a) > 1 && m.b >= 0 && !tile[m.b].rock; }
+    void strategy() {
+        if (!orders.empty() && ((t % 50 == 0 && prep > 6) || (t > entered + 5 && quality < 1.6f)))
+            orders.clear();
+        if (!orders.empty() && (own(target) ||
+                                (tile[target].kind == 0 && (tile[target].seen >= 0 || !kings.empty() ||
+                                                            (focus >= 0 && md(target, focus) > 5))) ||
+                                !valid(orders.front())))
+            orders.clear();
+        if (orders.empty()) {
+            quality = 0;
+            if (focus >= 0) {
+                bool known = tile[focus].kind == 2;
+                if (known || t >= 100) {
+                    float value = 640.f;
+                    if (live > 2) {
+                        value = known ? 590.f : 120.f;
+                        if (known)
+                            value *= std::clamp((o->total_army[me] + 10.f) /
+                                                    (o->total_army[tile[focus].side] + 10.f),
+                                                .3f, 1.8f);
+                    } else if (!known)
+                        value = 280.f;
+                    plan(focus, value);
+                }
+            }
+            std::vector<int> options;
+            // A neutral city's extra income takes about twice its garrison in
+            // ticks to pay back. In a duel, avoid giving up an imminent finish
+            // or spending the force needed to match the opponent's mobile army.
+            auto mobile = o->total_army[me] - o->total_land[me];
+            for (int c : towns) {
+                if (front[c] > 8)
+                    continue;
+                if (players == 2 && !hostile(c) &&
+                    (!kings.empty() || enemy[home] <= 6 || enemy[c] <= 3 || mobile <= pressure + defense[c]))
+                    continue;
+                options.push_back(c);
+            }
+            auto score = [&](int c) {
+                return (hostile(c) ? 100.f : 0.f) - defense[c] - 3 * front[c] - base[c] * .5f;
+            };
+            std::sort(options.begin(), options.end(), [&](int a, int b) { return score(a) > score(b); });
+            for (int j = 0; j < std::min(4, int(options.size())); ++j) {
+                int c = options[j];
+                if (hostile(c))
+                    plan(c, live > 2 ? 120.f : 185.f);
+                else if (live <= 2 && t >= 130)
+                    plan(c, 40.f);
+                else if (live > 2 && t >= 100 && base[c] <= 10 && enemy[c] > 2 && enemy[home] > 2) {
+                    float money = float(mobile) - defense[c];
+                    if (money > 8)
+                        plan(c, 225.f * std::clamp(money / 25.f, .6f, 1.4f));
+                }
+            }
+        }
+        if (!orders.empty()) {
+            auto m = orders.front();
+            if (valid(m) && !(players == 2 && m.b == last.a && m.a == last.b && own(m.b)) &&
+                (own(m.b) || pop(m.a) > defense[m.b] + 1)) {
+                float val = quality * (1 + std::min(1.f, .08f * (t - entered)));
+                if (live == 2 && t >= 100 && val > .7f)
+                    val = std::max(val, 3.f);
+                choice.offer(m, val);
+            } else
+                orders.clear();
+        }
+    }
+    void raid() {
+        if (striker < 0 || focus < 0)
+            return;
+        for (int s : units) {
+            int d = fromGoal[s];
+            if (pop(s) < (players == 2 ? 13 : 14) || d > 18 || pop(s) < 2 * d + (players == 2 ? 5 : 6))
+                continue;
+            if (d > 6 &&
+                pop(s) < std::min(80.f, players == 2 ? pressure * (.32f + .30f * rival.concentration) + 7
+                                                     : pressure * .55f + 8))
+                continue;
+            if (base[s] < 6 && d > 8)
+                continue;
+            if (kings.empty())
+                routesTo(focus);
+            for (int v : adj[s])
+                if (open(v) && fromGoal[v] < d) {
+                    if (!own(v) && pop(s) <= defense[v] + 1)
+                        continue;
+                    float val = 30.f + .05f * pop(s) + 1.2f * hostile(v) + 8 * vision[v] - .7f * d -
+                                .35f * std::min(60, threat[v]);
+                    if (own(v))
+                        val += .17f * std::min(25, pop(v));
+                    if (kings.empty())
+                        val += 7.f * coverageOnRoute(s, focus, v);
+                    if (v == last.a && s == last.b)
+                        val -= players == 2 ? (own(v) ? 18 : 3) : 2;
+                    choice.offer({s, v}, val);
+                }
+        }
+    }
+    // Spare moves can collect income before the next land bonus if the
+    // current column cannot arrive in time even with no interruptions.
+    bool canDivert(int remaining) const {
+        if (players != 2)
+            return remaining <= 13 && (orders.empty() || prep >= remaining + 3);
+        if (remaining > 14)
+            return false;
+        if (orders.empty())
+            return true;
+        if (prep <= 0 || prep > int(orders.size()))
+            return false;
+        // The queue contains both assembly and travel to the committed
+        // target. The current search focus may already be somewhere else.
+        return int(orders.size()) >= remaining + 7;
+    }
+    void harvest() {
+        if (t < 95 || (choice.value > 28 && choice.move.a >= 0 && fromGoal[choice.move.a] <= 8))
+            return;
+        int remaining = 50 - t % 50;
+        bool divert = canDivert(remaining);
+        int slack = players == 2 ? (rival.expansion > .6f ? 3 : 6) : 4;
+        int margin = pop(home);
+        for (int e : them)
+            if (tile[e].seen == t && base[e] <= 10)
+                margin = std::min(margin, pop(home) + base[e] * 2 - pop(e));
+        if (margin < 0)
+            return;
+        for (int s : units)
+            if (s != home && pop(s) > 1 && threat[s] < pop(s)) {
+                for (int v : adj[s]) {
+                    if (!open(v) || own(v) || pop(s) <= defense[v] + 1)
+                        continue;
+                    int available = pop(s) - 1 - defense[v];
+                    if (remaining > 1 && threat[v] >= available + 1)
+                        continue;
+                    bool steal = hostile(v);
+                    float reward = steal ? 2.45f : 1.f;
+                    if (tile[v].kind == 1)
+                        reward += 16;
+                    if (focus >= 0)
+                        reward += .11f * (fromGoal[s] - fromGoal[v]);
+                    reward += 2.f * vision[v];
+                    if (steal && pop(s) >= 3 && pop(s) < 23 && (prep > slack || orders.empty()))
+                        choice.offer({s, v}, 17 + reward);
+                    if (divert) {
+                        if (pop(s) > 6 && !steal)
+                            continue;
+                        choice.offer({s, v}, 14 + reward);
+                    }
+                }
+            }
+    }
+    // Search only the neighbourhood that can change a two-tick capture.
+    // The local board is rolled back after each pair of simultaneous orders.
+    struct Square {
+        int side, force;
+    };
+    Grid<Square> local;
+    int side(int c) const { return c < 0 ? -1 : local[c].side; }
+    int strength(int c) const { return local[c].force; }
+    bool first(Move a, Move b) const {
+        if (b.a < 0)
+            return true;
+        if (a.a < 0)
+            return false;
+        if (a.b == b.a && b.b != a.a)
+            return true;
+        if (b.b == a.a && a.b != b.a)
+            return false;
+        bool f = side(a.a) == side(a.b), g = side(b.a) == side(b.b);
+        if (f != g)
+            return f;
+        bool x = tile[a.b].kind == 2, y = tile[b.b].kind == 2;
+        if (x != y)
+            return !x;
+        if (strength(a.a) != strength(b.a))
+            return strength(a.a) > strength(b.a);
+        return (t % 2) ? side(a.a) > side(b.a) : side(a.a) < side(b.a);
+    }
+    void apply(Move a, int p) {
+        if (a.a < 0 || side(a.a) != p || strength(a.a) < 2)
+            return;
+        int sent = a.half ? strength(a.a) / 2 : strength(a.a) - 1;
+        local[a.a].force -= sent;
+        Square &to = local[a.b];
+        if (to.side == p)
+            to.force += sent;
+        else if (to.force >= sent)
+            to.force -= sent;
+        else
+            to = {p, sent - to.force};
+    }
+    int nextPower(int c) const { return strength(c) + (side(c) >= 0 ? growth(c, 1) : 0); }
+    // A defender can reinforce the general, or strike the source before
+    // it leaves. Against multiple approaches, one order must cover all.
+    int cover(int king, int p) const {
+        if (side(king) != p)
+            return -100000000;
+        int largest = 0, second = 0, source = -1, reinforce = 0;
+        for (int v : adj[king])
+            if (side(v) >= 0) {
+                int sent = nextPower(v) - 1;
+                if (side(v) == p)
+                    reinforce = std::max(reinforce, sent);
+                else if (sent > largest) {
+                    second = largest;
+                    largest = sent;
+                    source = v;
+                } else
+                    second = std::max(second, sent);
+            }
+        int hit = 0;
+        if (source >= 0)
+            for (int v : adj[source])
+                if (v != king && side(v) == p)
+                    hit = std::max(hit, nextPower(v) - 1);
+        return nextPower(king) - std::min(largest - reinforce, std::max(second, largest - hit));
+    }
+    int margin(int king, int p, Move a, Move b) {
+        int x = a.a < 0 ? king : a.a, y = a.a < 0 ? king : a.b, u = b.a < 0 ? king : b.a,
+            v = b.a < 0 ? king : b.b;
+        Square X = local[x], Y = local[y], U = local[u], V = local[v];
+        if (first(a, b)) {
+            apply(a, X.side);
+            apply(b, U.side);
+        } else {
+            apply(b, U.side);
+            apply(a, X.side);
+        }
+        int value = cover(king, p);
+        local[x] = X;
+        local[y] = Y;
+        local[u] = U;
+        local[v] = V;
+        return value;
+    }
+    // Before sending a column into contact, compare simultaneous orders for
+    // both sides. A strike on the source can cancel even a retreat. A merge
+    // into the threatened stack can resolve before a hostile arrival.
+    Move duel(Move current) {
+        if (players != 2 || t < 55 || !valid(current) || current.a == home || base[current.a] <= 2 ||
+            tile[current.b].kind != 0)
+            return current;
+        const int a = current.a, b = current.b;
+        // Do not disturb a safe transit or a committed interception.
+        const int landing = pop(a) - 1 + (own(b) ? pop(b) : -defense[b]);
+        if (pop(a) < 6 || choice.value >= 5000 ||
+            (threat[a] < pop(a) - 1 && (threat[b] < 5 || threat[b] < landing - 1)))
+            return current;
+        int e = -1;
+        auto visibleEnemy = [&](int v) { return hostile(v) && tile[v].seen == t; };
+        around(a, 2, [&](int c) {
+            if (visibleEnemy(c) && md(a, c) <= 2 && pop(c) >= 5 && base[c] > 2 &&
+                (e < 0 || pop(c) - 4 * md(c, a) > pop(e) - 4 * md(e, a)))
+                e = c;
+        });
+        if (e < 0 || (!kings.empty() && fromGoal[a] <= 4))
+            return current;
+
+        // Only these two stacks and directly connected supports may issue
+        // orders. Ordinary tiles out of sight can defend but cannot initiate.
+        std::vector<Move> moves{current}, replies(1);
+        auto add = [&](int s, int v, bool us) {
+            if (!open(v) || s == home || tile[v].kind == 2 || (us && s == a && v == b))
+                return;
+            if (us && !own(v) && !hostile(v) && pop(s) <= defense[v] + 1)
+                return;
+            (us ? moves : replies).push_back({s, v});
+        };
+        for (int c : adj[a]) {
+            add(a, c, true);
+            if (own(c) && pop(c) >= 2)
+                add(c, a, true);
+            if (visibleEnemy(c) && c != e && pop(c) >= 3)
+                add(c, a, false);
+        }
+        for (int c : adj[e]) {
+            add(e, c, false);
+            if (visibleEnemy(c) && pop(c) >= 3)
+                add(c, e, false);
+            if (own(c) && c != a && pop(c) >= 3)
+                add(c, e, true);
+        }
+        // Every possible endpoint and its neighbours lie in this diamond.
+        // Include next tick's growth when testing which side can pin a stack.
+        around(a, 4, [&](int c) { local[c] = {tile[c].side, defense[c]}; });
+        const float pulse = (t + 1) % 50 == 0 ? 2.f : 1.f;
+        auto value = [&](int c) {
+            int p = side(c);
+            if (p < 0)
+                return 0.f;
+            bool us = p == me;
+            int force = nextPower(c);
+            int d = us ? fromGoal[c] : base[c];
+            float reach = (us ? (kings.empty() ? 3.f : 6.f) : 4.f) / (3 + d);
+            float score = pulse + (tile[c].kind == 1 ? 12.f : 0.f) + std::min(force, 90) * reach;
+            if (force > 2) {
+                int hit = 0;
+                for (int v : adj[c])
+                    if (side(v) >= 0 && side(v) != p && tile[v].seen == t)
+                        hit = std::max(hit, nextPower(v) - 1);
+                // Only count the positional cost of being pinned. The
+                // exchange itself removes an equal army from both sides.
+                if (hit >= force - 1)
+                    score -= std::min(force, 42) * (us ? .39f : .13f);
+                score += std::min(16, force - 2) * .23f;
+            }
+            return us ? score : -score;
+        };
+        auto evaluate = [&](Move m, Move reply) {
+            // The score must cover the same region for every matrix entry.
+            // Compare the shared actors plus the change on other moved tiles.
+            int x = reply.a < 0 ? e : reply.a, y = reply.a < 0 ? e : reply.b;
+            std::array<int, 6> cells = {a, e, m.a, m.b, x, y};
+            int count = 2;
+            for (int i = 2; i < 6; ++i)
+                if (std::find(cells.begin(), cells.begin() + count, cells[i]) == cells.begin() + count)
+                    cells[count++] = cells[i];
+            Square old[6];
+            float score = 0.f;
+            for (int i = 0; i < count; ++i) {
+                old[i] = local[cells[i]];
+                score -= value(cells[i]);
+            }
+            if (first(m, reply)) {
+                apply(m, me);
+                apply(reply, 1 - me);
+            } else {
+                apply(reply, 1 - me);
+                apply(m, me);
+            }
+            for (int i = 0; i < count; ++i)
+                score += value(cells[i]);
+            if (reply.b == m.a && (side(m.a) != me || strength(m.a) <= 0))
+                score -= std::min(15.f, .55f * pop(m.a));
+            if (side(m.b) == me && !own(m.b))
+                score += 6.f * vision[m.b];
+            for (int i = 0; i < count; ++i)
+                local[cells[i]] = old[i];
+            return score;
+        };
+        Move result = current;
+        float best = -1e9f;
+        for (auto m : moves) {
+            float worst = 1e9f, total = 0;
+            for (auto reply : replies) {
+                float score = evaluate(m, reply);
+                worst = std::min(worst, score);
+                total += score;
+            }
+            // Hedge against the best reply and retain the longer plan when
+            // the local orders are close. Avoid repeating a cancelled march.
+            float score = .7f * worst + .3f * total / replies.size();
+            if (m.a == a && m.b == b)
+                score += 2.f;
+            else if (m.b == last.a && m.a == last.b && own(m.b))
+                score -= 4.f;
+            if (score > best) {
+                best = score;
+                result = m;
+            }
+        }
+        return result;
+    }
+
+    Move tactics(Move current) {
+        bool dangerNow = false;
+        for (int e : them)
+            if (tile[e].seen == t && base[e] <= 2 && pop(e) >= 2)
+                dangerNow = true;
+        if (!dangerNow)
+            return current;
+        std::vector<Move> replies(1), answers(1);
+        auto load = [&](int c) { local[c] = {tile[c].side, defense[c]}; };
+        around(home, 3, [&](int c) {
+            load(c);
+            if (base[c] > 2 || pop(c) < 2 || tile[c].seen != t || tile[c].side < 0)
+                return;
+            for (int v : adj[c])
+                if (open(v) && base[v] <= 1) {
+                    if (own(c))
+                        answers.push_back({c, v});
+                    else
+                        replies.push_back({c, v});
+                }
+        });
+        if (current.a >= 0) {
+            load(current.a);
+            load(current.b);
+        }
+        auto floor = [&](Move m) {
+            int result = 100000000;
+            for (auto reply : replies) {
+                result = std::min(result, margin(home, me, m, reply));
+                if (result <= -100000000)
+                    break;
+            }
+            return result;
+        };
+        int score = floor(current);
+        if (score >= 0)
+            return current;
+        if (current.a == home && pop(home) > 2)
+            answers.push_back({current.a, current.b, true});
+        for (auto m : answers) {
+            int safe = floor(m);
+            if (safe > score) {
+                score = safe;
+                current = m;
+            }
+        }
+        return current;
+    }
+    // A probe may divert a stack only when the immediate front is safe.
+    void scout() {
+        if (!kings.empty() || focus < 0 || t < 55 || danger >= 0)
+            return;
+        for (int c : units) {
+            if (bestProbe[c] <= .006f || c == home || pop(c) < 5 || threat[c] >= pop(c))
+                continue;
+            int v = probeNext[c];
+            float score = (t < 100 ? 180.f : 430.f) * bestProbe[c];
+            if (t < 100 || (pop(c) >= 13 && fromGoal[c] < 13 && (prep <= 1 || c == choice.move.a)))
+                choice.offer({c, v}, score);
+        }
+    }
+    Move choose() {
+        for (int c : kings)
+            for (int v : adj[c])
+                if (own(v) && pop(v) > pop(c) + 1)
+                    return {v, c};
+        if (t < 50 && (enemy[home] <= 2 || !kings.empty()))
+            opening = false;
+        if (t < 16 && !them.empty())
+            opening = false;
+        if (opening && t < 50) {
+            if (t < 16) {
+                if (t == 0 || t == 8 || bookValue < -1e8f)
+                    locate();
+                if (t == 8)
+                    bookValue = -1e9f;
+                for (int i = 0; i < 160; ++i)
+                    sample();
+                return {};
+            }
+            Move m = book[t];
+            if (m.a < 0 || (valid(m) && open(m.b) && (own(m.b) || pop(m.a) > defense[m.b] + 1)))
+                return m;
+            opening = false;
+        }
+        choice = {};
+        routeGoal = -1;
+        locate();
+        pressure = 0;
+        for (int p = 0; p < players; ++p)
+            if (p != me && o->alive[p])
+                pressure = std::max(
+                    pressure, int(std::min<std::int64_t>(1000000, o->total_army[p] - o->total_land[p])));
+        if (live > 2)
+            pressure = std::min(
+                pressure, int(std::clamp<std::int64_t>(o->total_army[me] - o->total_land[me], 0, 1000000)));
+        fronts();
+        trackThreat();
+        respond();
+        raceToGeneral();
+        reinforceFromMemory();
+        if (choice.value < 5000) {
+            field();
+            if (t >= 55)
+                strategy();
+            if (live <= 2 || !kings.empty())
+                raid();
+            harvest();
+            scout();
+            // Idle support before the next wave can reinforce the general.
+            if ((players == 2 ? (t > 63 && t <= 69) : (t > 66 && t <= 71)) && choice.value < 1.35f)
+                for (int v : adj[home])
+                    if (own(v) && pop(v) > 1)
+                        choice.offer({v, home}, 1.66f);
+        }
+        Move m = tactics(reserveHome(duel(choice.move)));
+        if (!orders.empty()) {
+            if (m.a == orders.front().a && m.b == orders.front().b) {
+                orders.erase(orders.begin());
+                if (prep > 0)
+                    --prep;
+            } else if (danger >= 0 || t - entered > 55)
+                orders.clear();
+        }
+        return m;
+    }
+    std::int64_t act(const ArenaObservation *obs) {
+        o = obs;
+        if (!o || me < 0 || me >= o->players || o->players < 2 || o->players > 8 || !o->alive[me] ||
+            o->width <= 0 || o->height <= 0 || std::int64_t(o->width) * o->height > N || o->general_pos < 0 ||
+            o->general_pos >= o->width * o->height)
+            return 0;
+        if (!w) {
+            init();
+            home = o->general_pos;
+        }
+        if (w != o->width || h != o->height || players != o->players)
+            return 0;
+        read();
+        survey();
+        Move m = choose();
+        o = nullptr;
+        reversed = m.a >= 0 && m.a == last.b && m.b == last.a;
+        last = m;
+        if (valid(m))
+            for (int d = 0; d < 4; ++d)
+                if (adj[m.a][d] == m.b)
+                    return arena_move(m.a, d, m.half);
+        return 0;
+    }
+};
+} // namespace tempest
+extern "C" void *arena_create(int player, std::uint64_t seed, const char *) {
+    return new tempest::Player(player, seed);
+}
+extern "C" std::int64_t arena_act(void *instance, const ArenaObservation *o) {
+    return static_cast<tempest::Player *>(instance)->act(o);
+}
+extern "C" void arena_destroy(void *instance) {
+    delete static_cast<tempest::Player *>(instance);
+}

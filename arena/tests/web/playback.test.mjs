@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Playback } from '../../src/generals_arena/web/playback.js';
+import { Playback } from '../../src/generals_arena/web/static/playback.js';
 
 test('browser animation APIs retain the Window receiver when playback starts and pauses',()=>{
   const request=globalThis.requestAnimationFrame,cancel=globalThis.cancelAnimationFrame;

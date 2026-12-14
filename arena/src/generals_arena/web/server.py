@@ -15,7 +15,7 @@ from generals_arena.competitions.leaderboard import LeaderboardStatistics
 from generals_arena.competitions.rating import validate_mode
 from generals_arena.util import digest
 
-STATIC = Path(__file__).parent
+STATIC = Path(__file__).parent / "static"
 
 
 def make_server(store, host="127.0.0.1", port=8086):

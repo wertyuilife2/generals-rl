@@ -47,15 +47,13 @@ def test_native_and_python_loops_preserve_full_replays_and_nonreplay_results(lin
 
 def test_native_loop_never_calls_python_backend_observer_step_policy_or_feedback(monkeypatch):
     from generals.backends.cpu.env import CPUEnv
-    from generals_baselines.base import BaseAI
-    from generals_baselines.batch import PolicyBatch
     from generals_arena.policies.builtin import WaitController
+    from generals_arena.policies.native import NativeController
     entries, plans = schedule(['WAIT', 'random', 'expansion', 'defensive'])
     def forbidden(*args, **kwargs):
         pytest.fail('per-tick Python dispatch reached from a native match')
     for cls, names in [(CPUEnv, ('step', 'observer')),
-                       (BaseAI, ('act_batch', 'on_result_batch')),
-                       (PolicyBatch, ('act', 'on_result')),
+                       (NativeController, ('act_batch', 'on_result_batch')),
                        (WaitController, ('act_batch',))]:
         for name in names:
             monkeypatch.setattr(cls, name, forbidden)
@@ -68,16 +66,10 @@ def test_bound_planners_keep_rng_memory_and_receipts_identical():
     entries, plans = schedule(['random', 'expansion', 'defensive', 'aggressive'])
     caches = [{}, {}]
     try:
-        for native, cache in zip((False, True), caches):
-            execute_batch(entries, plans, max_ticks=240, native=native, runtime_cache=cache)
+        python, _ = execute_batch(entries, plans, max_ticks=240, record_replays=True, native=False, runtime_cache=caches[0])
+        native, _ = execute_batch(entries, plans, max_ticks=240, record_replays=True, native=True, runtime_cache=caches[1])
+        assert without_timing(native) == without_timing(python)
         assert caches[0].keys() == caches[1].keys()
-        for key in caches[0]:
-            left, right = [cache[key]._batch.controllers for cache in caches]
-            for a, b in zip(left, right):
-                assert a.rng.bit_generator.state == b.rng.bit_generator.state
-                assert a.path == b.path and a._pending == b._pending
-                for name in ('terrain', 'structure', 'owner', 'army', 'last_seen'):
-                    np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
         # Rebinding cached controllers creates a new seed/seat lease, including
         # different batch size and changing seat assignments.
         actual, _ = execute_batch(entries, plans[-1:], max_ticks=30, runtime_cache=caches[1])

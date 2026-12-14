@@ -10,7 +10,7 @@ import numpy as np
 
 from generals_arena.competitions.rating import (CF_SCALE, FFA_MEAN, PROVISIONAL_GAMES,
                                                 rating_mode, validate_mode)
-from generals_arena.competitions.titles import rating_title
+from generals_arena.competitions.rating import rating_title
 from generals_arena.util import canonical
 
 # The same zero-centred prior for every log strength prevents separation

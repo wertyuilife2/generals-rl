@@ -27,11 +27,11 @@ class WaitController:
         pass
 
     def act_batch(self, raw):
+        import numpy as np
         active = raw['active']
-        if hasattr(active, 'device'):
+        if not isinstance(active, np.ndarray) and hasattr(active, 'device'):
             import torch
             return torch.zeros(active.shape, dtype=torch.int64, device=active.device)
-        import numpy as np
         return np.zeros(active.shape, dtype=np.int64)
 
     @contextmanager

@@ -24,12 +24,12 @@ from generals_arena.competitions.schedules import fixed_panel
 from generals_arena.competitions.schedules import round_robin
 from generals_arena.competitions.rating import POLICY
 from generals_arena.competitions.calibration import reference_identity
-from generals_arena.competitions.rating_session import score_results
+from generals_arena.competitions.rating import score_results
 from generals_arena.matches.results import aggregate
 from generals_arena.matches.results import seat_outcome
-from generals_arena.matches.reporting import output_path
-from generals_arena.matches.reporting import replay_writer
-from generals_arena.matches.reporting import write_report
+from generals_arena.matches.results import output_path
+from generals_arena.matches.results import replay_writer
+from generals_arena.matches.results import write_report
 
 def make_profile(map_config, *, max_ticks=2048, opponents=None, seed=1000042,
                  maps_per_opponent=50, paired_seats=True, calibration=None, decision_limit_ms=10):

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { winColor } from '../../src/generals_arena/web/matrix.js';
+import { winColor } from '../../src/generals_arena/web/static/matrix.js';
 
 test('matrix colors distinguish no evidence, zero wins and fifty percent',()=>{
   assert.equal(winColor(null),'transparent');
